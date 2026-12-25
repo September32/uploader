@@ -213,7 +213,23 @@ class GenKeyDialog(tk.Toplevel):
         self.destroy()
 
     def _browse_dir(self) -> None:
-        d = filedialog.askdirectory(parent=self, title="选择密钥保存目录", initialdir=self.dir_var.get() or None)
+        raw = self.dir_var.get().strip()
+        if not raw:
+            raw = os.path.join(self.master.store.app_dir, ".ssh")
+        initial_dir = os.path.abspath(os.path.expanduser(raw))
+        if not os.path.isdir(initial_dir):
+            try:
+                os.makedirs(initial_dir, exist_ok=True)
+                try:
+                    os.chmod(initial_dir, 0o700)
+                except OSError:
+                    pass
+            except OSError:
+                app_dir = self.master.store.app_dir
+                initial_dir = app_dir if os.path.isdir(app_dir) else ""
+        d = filedialog.askdirectory(
+            parent=self, title="选择密钥保存目录", initialdir=initial_dir or None
+        )
         if d:
             self.dir_var.set(d)
 
