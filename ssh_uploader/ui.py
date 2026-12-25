@@ -67,6 +67,7 @@ class GenKeyDialog(tk.Toplevel):
         self._q: queue.Queue = queue.Queue()
         self._poll_id: str | None = None
         self._copied_after_id: str | None = None
+        self._pub_copied_after_id: str | None = None
         self._running = False
         self.pub_key = ""
         self.passphrase_used = ""
@@ -165,6 +166,8 @@ class GenKeyDialog(tk.Toplevel):
             btn_row, text="复制公钥", width=12, command=self._copy_pub, state=tk.DISABLED
         )
         self.copy_btn.pack(side=tk.LEFT)
+        self.pub_copied_label = ttk.Label(btn_row, text="", foreground="#3a7d44")
+        self.pub_copied_label.pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(btn_row, text="关闭", width=12, command=self._close).pack(side=tk.RIGHT)
 
         self.bind("<Destroy>", self._on_destroy)
@@ -324,7 +327,18 @@ class GenKeyDialog(tk.Toplevel):
         self.clipboard_clear()
         self.clipboard_append(self.pub_key)
         self.update()  # 确保关闭窗口后剪贴板内容仍然有效
-        messagebox.showinfo("已复制", "公钥已复制到剪贴板", parent=self)
+        self.pub_copied_label.config(text="已复制")
+        if self._pub_copied_after_id is not None:
+            try:
+                self.after_cancel(self._pub_copied_after_id)
+            except Exception:
+                pass
+        self._pub_copied_after_id = self.after(1500, self._clear_pub_copied_tip)
+
+    def _clear_pub_copied_tip(self) -> None:
+        self._pub_copied_after_id = None
+        if self.winfo_exists():
+            self.pub_copied_label.config(text="")
 
     def _on_destroy(self, event: tk.Event) -> None:
         if event.widget is not self:
@@ -335,12 +349,14 @@ class GenKeyDialog(tk.Toplevel):
             except Exception:
                 pass
             self._poll_id = None
-        if self._copied_after_id is not None:
-            try:
-                self.after_cancel(self._copied_after_id)
-            except Exception:
-                pass
-            self._copied_after_id = None
+        for attr in ("_copied_after_id", "_pub_copied_after_id"):
+            after_id = getattr(self, attr)
+            if after_id is not None:
+                try:
+                    self.after_cancel(after_id)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         try:
             if self.master.winfo_exists():
                 self.master.grab_set()
