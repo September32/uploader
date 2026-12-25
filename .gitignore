@@ -1,0 +1,12 @@
+# 本地敏感数据（包含加密配置、known_hosts、私钥）
+config.enc
+known_hosts
+.ssh/
+
+# Python / 构建产物
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.spec
