@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import shutil
 import sys
 import tempfile
+import uuid
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -16,8 +19,19 @@ from . import DEFAULT_REMOTE_DIR
 ENC_CONFIG_NAME = "config.enc"
 KNOWN_HOSTS_NAME = "known_hosts"
 
-# 密钥直接写在 config.enc 开头：前 KEY_LEN 个字符为 Fernet 密钥，其余为密文。
-KEY_LEN = 44
+# 密钥直接写在 config.enc 开头：前 KEY_LEN 个字符为去掉横杠的 UUID，其余为密文。
+KEY_LEN = 32
+
+
+def generate_key() -> str:
+    """生成去掉横杠的 UUID 作为密钥（32 位十六进制字符）。"""
+    return uuid.uuid4().hex
+
+
+def _fernet_key(key: bytes) -> bytes:
+    """把 32 位十六进制密钥派生为 Fernet 使用的 urlsafe base64 密钥。"""
+    digest = hashlib.sha256(key).digest()
+    return base64.urlsafe_b64encode(digest)
 
 AUTH_MODES = ("password", "key")
 
@@ -114,12 +128,12 @@ class ConfigStore:
 
     # ---------- 加解密 ----------
     def _decrypt(self, raw: bytes) -> bytes:
-        """按“前 KEY_LEN 个字符为密钥、其余为密文”的格式解密。"""
+        """按“前 KEY_LEN 个字符为 UUID 密钥、其余为密文”的格式解密。"""
         if len(raw) <= KEY_LEN:
             raise ConfigError("配置内容不完整")
         key, token = raw[:KEY_LEN], raw[KEY_LEN:]
         try:
-            return Fernet(key).decrypt(token)
+            return Fernet(_fernet_key(key)).decrypt(token)
         except (ValueError, InvalidToken) as exc:
             raise ConfigError("密钥或密文无效") from exc
 
@@ -152,8 +166,8 @@ class ConfigStore:
             except OSError:
                 pass
         payload = json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8")
-        # 每次保存随机生成密钥，与密文拼接后写入同一个文件
-        key = Fernet.generate_key()
-        token = Fernet(key).encrypt(payload)
-        atomic_write(self.enc_path, key + token, mode=0o600)
+        # 每次保存随机生成去掉横杠的 UUID 密钥，与密文拼接后写入同一个文件
+        key = generate_key()
+        token = Fernet(_fernet_key(key.encode("ascii"))).encrypt(payload)
+        atomic_write(self.enc_path, key.encode("ascii") + token, mode=0o600)
         self._preserve_backup = False

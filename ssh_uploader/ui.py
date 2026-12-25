@@ -26,6 +26,7 @@ from .core import (
     test_connection,
     upload_files,
 )
+from .resources import apply_window_icon, set_windows_app_user_model_id
 
 
 def center_window(win: tk.Misc, width: int, height: int, parent: tk.Misc | None = None) -> None:
@@ -59,6 +60,7 @@ class GenKeyDialog(tk.Toplevel):
         super().__init__(master)
         self.master = master
         self.title("生成 SSH 密钥对")
+        apply_window_icon(self)
         self.transient(master)
         self.resizable(False, False)
 
@@ -343,6 +345,7 @@ class ConfigDialog(tk.Toplevel):
         self.cfg = cfg
         self.msg_q = msg_q
         self.title("服务器配置管理")
+        apply_window_icon(self)
         self.transient(master)
         self._editing_name = ""
         self._testing = False
@@ -670,9 +673,21 @@ class ConfigDialog(tk.Toplevel):
         return None
 
     def _browse_key(self) -> None:
+        # 默认定位到应用所在目录下的 .ssh；不存在则先创建
+        initial_dir = os.path.join(self.store.app_dir, ".ssh")
+        try:
+            if not os.path.isdir(initial_dir):
+                os.makedirs(initial_dir, exist_ok=True)
+                try:
+                    os.chmod(initial_dir, 0o700)
+                except OSError:
+                    pass
+        except OSError:
+            initial_dir = self.store.app_dir
         p = filedialog.askopenfilename(
             parent=self,
             title="选择私钥文件",
+            initialdir=initial_dir,
             filetypes=[("私钥文件", "id_* *.pem *.key"), ("所有文件", "*.*")],
         )
         if p:
@@ -844,6 +859,7 @@ class UploaderApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("SSH 上传工具")
+        apply_window_icon(self)
         self.minsize(720, 600)
         center_window(self, 820, 720)
 
@@ -1264,5 +1280,6 @@ class UploaderApp(tk.Tk):
 
 
 def main() -> None:
+    set_windows_app_user_model_id()
     app = UploaderApp()
     app.mainloop()

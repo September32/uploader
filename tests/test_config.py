@@ -1,6 +1,9 @@
+import base64
+import hashlib
 import os
 import stat
 import sys
+import uuid
 
 import pytest
 from cryptography.fernet import Fernet
@@ -57,10 +60,13 @@ def test_roundtrip_and_encrypted_at_rest(tmp_path):
     assert b"example.com" not in raw
     assert b"secret" not in raw
     assert b"alice" not in raw
-    # 前 KEY_LEN 个字节就是密钥，其后为密文
+    # 前 KEY_LEN 个字符是去掉横杠的 UUID，其后为密文
     key, token = raw[:KEY_LEN], raw[KEY_LEN:]
-    assert len(key) == KEY_LEN == 44
-    assert "example.com" in Fernet(key).decrypt(token).decode("utf-8")
+    assert len(key) == KEY_LEN == 32
+    key_text = key.decode("ascii")
+    assert "-" not in key_text and uuid.UUID(key_text).hex == key_text
+    fernet_key = base64.urlsafe_b64encode(hashlib.sha256(key).digest())
+    assert "example.com" in Fernet(fernet_key).decrypt(token).decode("utf-8")
 
     loaded, warning = store.load()
     assert warning is None
