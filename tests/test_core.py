@@ -24,6 +24,11 @@ class FakeRemoteFile:
         self.path = path
         self.buf = bytearray()
         self.closed = False
+        self.pipelined = False
+
+    def set_pipelined(self, pipelined: bool = True) -> None:
+        self.pipelined = pipelined
+        self.sftp.pipelined_paths[self.path] = pipelined
 
     def write(self, data: bytes) -> int:
         if self.sftp.fail_on_write == self.path:
@@ -59,6 +64,8 @@ class FakeSFTP:
         self.fail_open_contains: str | None = None
         self.stat_calls = 0
         self.mkdir_calls = 0
+        self.pipelined_paths: dict[str, bool] = {}
+        self.rplus_attempts = 0
 
     def _norm(self, path: str) -> str:
         p = str(path).replace("\\", "/")
@@ -100,8 +107,11 @@ class FakeSFTP:
         self.dirs.add(p)
 
     def open(self, path: str, mode: str = "rb") -> FakeRemoteFile:
-        assert mode == "wb"
         p = self._norm(path)
+        if mode == "r+":
+            self.rplus_attempts += 1
+            raise OSError(errno.EACCES, "random write not supported", path)
+        assert mode == "wb"
         if self.fail_open_contains and self.fail_open_contains in p:
             raise OSError(errno.EACCES, "Permission denied", path)
         parent = p.rsplit("/", 1)[0] or "/"
@@ -303,6 +313,70 @@ def test_rate_limiter_enforces_rate_and_cancel():
     assert time.monotonic() - t0 < 0.3
 
 
+def test_rate_limiter_shared_across_threads_keeps_total_rate():
+    limiter = core.RateLimiter(40_000)  # 40 KB/s，共 8 次 × 10KB = 80KB -> 约 2s
+    limiter.start()
+    errors: list[BaseException] = []
+
+    def worker():
+        try:
+            for _ in range(2):
+                limiter.consume(10_000)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    t0 = time.monotonic()
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    elapsed = time.monotonic() - t0
+    assert not errors
+    assert 1.6 <= elapsed < 4.0, elapsed
+
+
+def test_rate_limiter_idle_does_not_accumulate_burst_credit():
+    limiter = core.RateLimiter(1000)  # 1000 B/s
+    limiter.start()
+    time.sleep(0.3)  # 空闲期间不应攒下 0.3 秒的发送额度
+    t0 = time.monotonic()
+    limiter.consume(100)  # 仍需完整等待约 0.1s
+    elapsed = time.monotonic() - t0
+    assert elapsed >= 0.08, elapsed
+
+
+def test_upload_speed_uses_recent_window_not_cumulative_average(tmp_path):
+    f = make_file(tmp_path / "burst.bin", b"x" * 20)
+    plan = core.build_plan([{"path": str(f), "is_dir": False}])
+    sftp = FakeSFTP()
+    fake_now = [0.0]
+    writes = [0]
+
+    def clock() -> float:
+        return fake_now[0]
+
+    def on_write(_path: str, _n: int) -> None:
+        writes[0] += 1
+        fake_now[0] += 0.01 if writes[0] <= 10 else 0.5
+
+    sftp.on_write = on_write
+    progresses: list[core.ProgressInfo] = []
+    core.upload_with_sftp(
+        sftp,
+        "/data",
+        plan,
+        chunk_size=1,
+        progress=progresses.append,
+        progress_interval=0,
+        clock=clock,
+    )
+    # 前 10 字节很快、后 10 字节每 0.5 秒才 1 字节：最终速度应反映最近窗口（约 2 B/s），
+    # 而不是全程平均（20 B / 5.1 s ≈ 3.9 B/s）。
+    assert progresses[-1].speed_bps == pytest.approx(2.0, abs=0.4)
+    assert progresses[-1].eta_seconds == 0.0
+
+
 # ---------------------------------------------------------------------------
 # 上传
 # ---------------------------------------------------------------------------
@@ -338,6 +412,8 @@ def test_upload_success_nested_and_empty_dirs(tmp_path):
     # 依次创建 /srv、/srv/app、/srv/app/src、/srv/app/src/sub、/srv/app/src/sub/empty
     assert sftp.mkdir_calls == 5
     assert any("上传 src/a.txt" in line for line in logs)
+    # 写入开启管道化，避免每个 32KB 分片都等待一次 RTT 确认
+    assert sftp.pipelined_paths.get("/srv/app/src/a.txt.uploading") is True
 
 
 def test_upload_default_tmp_home_and_tilde_base(tmp_path):
@@ -362,10 +438,10 @@ def test_upload_default_tmp_home_and_tilde_base(tmp_path):
 @pytest.mark.parametrize(
     "remote_path,timestamp,expected",
     [
-        ("/srv/app/a.txt", "20261225143005", "/srv/app/a_20261225143005.txt"),
-        ("a.tar.gz", "20261225143005", "a.tar_20261225143005.gz"),
-        ("README", "20261225143005", "README_20261225143005"),
-        (".bashrc", "20261225143005", ".bashrc_20261225143005"),
+        ("/srv/app/a.txt", "20261225143005", "/srv/app/a.txt.20261225143005"),
+        ("a.tar.gz", "20261225143005", "a.tar.gz.20261225143005"),
+        ("README", "20261225143005", "README.20261225143005"),
+        (".bashrc", "20261225143005", ".bashrc.20261225143005"),
         ("dir/", "20261225143005", "dir/"),
         ("/", "20261225143005", "/"),
     ],
@@ -388,7 +464,7 @@ def test_resolve_remote_target_keeps_missing_path_and_renames_existing():
     path, renamed = core.resolve_remote_target(
         sftp, "/home/user/data/a.txt", timestamp="20261225143005"
     )
-    assert (path, renamed) == ("/home/user/data/a_20261225143005.txt", True)
+    assert (path, renamed) == ("/home/user/data/a.txt.20261225143005", True)
 
     path, renamed = core.resolve_remote_target(
         sftp, "/home/user/data/new.txt", timestamp="20261225143005"
@@ -400,17 +476,17 @@ def test_resolve_remote_target_keeps_missing_path_and_renames_existing():
     path, renamed = core.resolve_remote_target(
         sftp, "/home/user/data", timestamp="20261225143005"
     )
-    assert (path, renamed) == ("/home/user/data_20261225143005", True)
+    assert (path, renamed) == ("/home/user/data.20261225143005", True)
 
 
 def test_resolve_remote_target_appends_counter_when_renamed_name_exists():
     sftp = FakeSFTP()
     sftp.files["/d/a.txt"] = b"old"
-    sftp.files["/d/a_20261225143005.txt"] = b"already renamed"
-    sftp.files["/d/a_20261225143005_2.txt"] = b"again"
+    sftp.files["/d/a.txt.20261225143005"] = b"already renamed"
+    sftp.files["/d/a.txt.20261225143005_2"] = b"again"
 
     path, renamed = core.resolve_remote_target(sftp, "/d/a.txt", timestamp="20261225143005")
-    assert renamed and path == "/d/a_20261225143005_3.txt"
+    assert renamed and path == "/d/a.txt.20261225143005_3"
 
 
 @pytest.mark.parametrize("support_posix_rename", [True, False])
@@ -426,13 +502,13 @@ def test_upload_renames_existing_remote_file(tmp_path, support_posix_rename):
     logs: list[str] = []
     summary = core.upload_with_sftp(sftp, "data", plan, log=logs.append, now=lambda: fixed)
 
-    renamed_path = f"/home/user/data/a_{stamp}.txt"
+    renamed_path = f"/home/user/data/a.txt.{stamp}"
     assert summary.uploaded == 1 and summary.failed == []
     assert sftp.files["/home/user/data/a.txt"] == b"old"  # 原文件不被覆盖
     assert sftp.files[renamed_path] == b"new"
-    assert summary.renamed == [("a.txt", f"a_{stamp}.txt")]
+    assert summary.renamed == [("a.txt", f"a.txt.{stamp}")]
     assert renamed_path + core.PART_SUFFIX not in sftp.files
-    assert any("重命名" in line and f"a_{stamp}.txt" in line for line in logs)
+    assert any("重命名" in line and f"a.txt.{stamp}" in line for line in logs)
 
 
 def test_upload_existing_files_in_nested_folder_are_renamed_individually(tmp_path):
@@ -449,9 +525,9 @@ def test_upload_existing_files_in_nested_folder_are_renamed_individually(tmp_pat
 
     assert summary.ok and summary.uploaded == 2
     assert sftp.files["/home/user/data/src/same.txt"] == b"old-same"
-    assert sftp.files[f"/home/user/data/src/same_{stamp}.txt"] == b"new-same"
+    assert sftp.files[f"/home/user/data/src/same.txt.{stamp}"] == b"new-same"
     assert sftp.files["/home/user/data/src/sub/only.txt"] == b"new-only"
-    assert summary.renamed == [("src/same.txt", f"src/same_{stamp}.txt")]
+    assert summary.renamed == [("src/same.txt", f"src/same.txt.{stamp}")]
 
 
 def test_upload_renames_repeatedly_when_timestamped_name_already_exists(tmp_path):
@@ -462,14 +538,14 @@ def test_upload_renames_repeatedly_when_timestamped_name_already_exists(tmp_path
     fixed = 1767225600.0
     stamp = core.format_timestamp(fixed)
     sftp.files["/home/user/d/a.txt"] = b"first"
-    sftp.files[f"/home/user/d/a_{stamp}.txt"] = b"second"
+    sftp.files[f"/home/user/d/a.txt.{stamp}"] = b"second"
 
     summary = core.upload_with_sftp(sftp, "d", plan, now=lambda: fixed)
     assert summary.ok and summary.uploaded == 1
     assert sftp.files["/home/user/d/a.txt"] == b"first"
-    assert sftp.files[f"/home/user/d/a_{stamp}.txt"] == b"second"
-    assert sftp.files[f"/home/user/d/a_{stamp}_2.txt"] == b"third"
-    assert summary.renamed == [("a.txt", f"a_{stamp}_2.txt")]
+    assert sftp.files[f"/home/user/d/a.txt.{stamp}"] == b"second"
+    assert sftp.files[f"/home/user/d/a.txt.{stamp}_2"] == b"third"
+    assert summary.renamed == [("a.txt", f"a.txt.{stamp}_2")]
 
 
 def test_cancel_cleans_temp_file_and_preserves_existing_target(tmp_path):
@@ -521,7 +597,7 @@ def test_write_failure_cleans_temp_and_records_failure(tmp_path):
     sftp.dirs.add("/home/user/d")
     sftp.files["/home/user/d/x.bin"] = b"old"
     fixed = 1767225600.0
-    renamed = f"/home/user/d/x_{core.format_timestamp(fixed)}.bin"
+    renamed = f"/home/user/d/x.bin.{core.format_timestamp(fixed)}"
     sftp.fail_on_write = renamed + core.PART_SUFFIX
 
     summary = core.upload_with_sftp(sftp, "d", plan, chunk_size=4, now=lambda: fixed)
@@ -530,6 +606,116 @@ def test_write_failure_cleans_temp_and_records_failure(tmp_path):
     assert sftp.files["/home/user/d/x.bin"] == b"old"
     assert renamed not in sftp.files
     assert renamed + core.PART_SUFFIX not in sftp.files
+
+
+def test_parallel_failure_falls_back_to_single_and_disables_parallel(tmp_path):
+    first = make_file(tmp_path / "a.bin", b"A" * 10)
+    second = make_file(tmp_path / "b.bin", b"B" * 12)
+    plan = core.UploadPlan(
+        files=[
+            core.PlannedFile(str(first), "a.bin", 10),
+            core.PlannedFile(str(second), "b.bin", 12),
+        ]
+    )
+    sftp = FakeSFTP()
+
+    class RejectingExtra:
+        def __init__(self):
+            self.open_attempts = 0
+            self.closed = False
+
+        def open(self, path, mode="rb"):
+            self.open_attempts += 1
+            raise OSError(errno.EACCES, "random write not supported", path)
+
+        def close(self):
+            self.closed = True
+
+    extra = RejectingExtra()
+    open_calls = []
+
+    def open_extra():
+        open_calls.append(1)
+        return extra
+
+    logs: list[str] = []
+    summary = core.upload_with_sftp(
+        sftp,
+        "/data",
+        plan,
+        log=logs.append,
+        open_extra_sftp=open_extra,
+        parallel_min_size=1,
+        parallel_block_size=4,
+        parallel_connections=2,
+        progress_interval=0,
+    )
+    assert summary.ok and summary.uploaded == 2
+    assert sftp.files["/data/a.bin"] == b"A" * 10
+    assert sftp.files["/data/b.bin"] == b"B" * 12
+    assert not any(p.endswith(core.PART_SUFFIX) for p in sftp.files)
+    # 只尝试建立一次额外连接；并行失败后第二个大文件直接走单连接
+    assert len(open_calls) == 1
+    assert extra.closed
+    assert sftp.rplus_attempts == 1
+    assert sum("并行上传失败" in line for line in logs) == 1
+    assert sum("大文件并行上传" in line for line in logs) == 1
+
+
+def test_cancel_during_parallel_connect_is_prompt_and_cleans_up(tmp_path):
+    f = make_file(tmp_path / "x.bin", b"x" * 12)
+    plan = core.build_plan([{"path": str(f), "is_dir": False}])
+    sftp = FakeSFTP()
+    cancel = threading.Event()
+    started = threading.Event()
+    gate = threading.Event()
+    created = []
+
+    class SlowConn:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    def open_extra():
+        started.set()
+        gate.wait(5)
+        conn = SlowConn()
+        created.append(conn)
+        return conn
+
+    def trigger():
+        if started.wait(1):
+            time.sleep(0.05)
+            cancel.set()
+
+    trigger_thread = threading.Thread(target=trigger, daemon=True)
+    trigger_thread.start()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(core.UploadCancelled):
+            core.upload_with_sftp(
+                sftp,
+                "/data",
+                plan,
+                cancel_event=cancel,
+                open_extra_sftp=open_extra,
+                parallel_min_size=1,
+                parallel_block_size=4,
+                parallel_connections=2,
+                progress_interval=0,
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, elapsed
+        assert "/data/x.bin.uploading" not in sftp.files
+    finally:
+        gate.set()
+        trigger_thread.join(1)
+    deadline = time.monotonic() + 1.0
+    while not created and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert created and created[0].closed
 
 
 def test_upload_files_rejects_empty_plan_without_connecting(tmp_path):

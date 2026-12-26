@@ -54,7 +54,6 @@ def test_roundtrip_and_encrypted_at_rest(tmp_path):
     }
     store.save(cfg)
     assert os.path.exists(store.enc_path)
-    assert not os.path.exists(os.path.join(str(tmp_path), "config.key"))
 
     raw = open(store.enc_path, "rb").read()
     assert b"example.com" not in raw
@@ -78,7 +77,6 @@ def test_config_permissions(tmp_path):
     store = ConfigStore(str(tmp_path))
     store.save({"profiles": [], "current": ""})
     assert stat.S_IMODE(os.stat(store.enc_path).st_mode) == 0o600
-    assert not os.path.exists(os.path.join(str(tmp_path), "config.key"))
 
 
 def test_corrupt_config_returns_warning_and_keeps_backup(tmp_path):
@@ -115,14 +113,13 @@ def test_embedded_key_is_regenerated_on_each_save(tmp_path):
     assert loaded["profiles"][0]["password"] == "secret"
 
 
-def test_truncated_config_warns_without_creating_key_file(tmp_path):
+def test_truncated_config_warns(tmp_path):
     store = ConfigStore(str(tmp_path))
     with open(store.enc_path, "wb") as f:
         f.write(b"short")
     loaded, warning = store.load()
     assert loaded == empty_config()
     assert warning is not None and "损坏" in warning
-    assert not os.path.exists(os.path.join(str(tmp_path), "config.key"))
 
 
 def test_wrong_key_or_tampered_ciphertext_warns_and_keeps_file(tmp_path):

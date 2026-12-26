@@ -249,7 +249,7 @@ def test_real_upload_folder_rename_conflicts_and_tilde(local_server, tmp_path):
     assert (root / "srv" / "app" / "src" / "sub" / "empty").is_dir()
     assert not any(p.name.endswith(core.PART_SUFFIX) for p in (root / "srv" / "app" / "src").rglob("*"))
 
-    # 目标已存在同名文件：不覆盖，重命名为 原名_YYYYMMDDHHMMSS.扩展名
+    # 目标已存在同名文件：不覆盖，重命名为 原名<扩展名>.YYYYMMDDHHMMSS
     existing = root / "srv" / "app" / "a.txt"
     existing.write_bytes(b"OLD-CONTENT")
     plan_file = core.build_plan([{"path": str(src / "a.txt"), "is_dir": False}])
@@ -258,17 +258,17 @@ def test_real_upload_folder_rename_conflicts_and_tilde(local_server, tmp_path):
     summary = core.upload_files(profile, plan_file, known_hosts_path=known_hosts, now=lambda: fixed)
     assert summary.ok and summary.uploaded == 1
     assert existing.read_bytes() == b"OLD-CONTENT"
-    renamed = root / "srv" / "app" / f"a_{stamp}.txt"
+    renamed = root / "srv" / "app" / f"a.txt.{stamp}"
     assert renamed.read_bytes() == b"hello world"
-    assert summary.renamed == [("a.txt", f"a_{stamp}.txt")]
+    assert summary.renamed == [("a.txt", f"a.txt.{stamp}")]
     assert not (root / "srv" / "app" / "a.txt.uploading").exists()
-    assert not (root / "srv" / "app" / f"a_{stamp}.txt.uploading").exists()
+    assert not (root / "srv" / "app" / f"a.txt.{stamp}.uploading").exists()
 
     # 同一秒再次上传：带时间戳的名称也已存在，继续追加 _2
     summary = core.upload_files(profile, plan_file, known_hosts_path=known_hosts, now=lambda: fixed)
     assert summary.ok and summary.uploaded == 1
-    assert (root / "srv" / "app" / f"a_{stamp}_2.txt").read_bytes() == b"hello world"
-    assert summary.renamed == [("a.txt", f"a_{stamp}_2.txt")]
+    assert (root / "srv" / "app" / f"a.txt.{stamp}_2").read_bytes() == b"hello world"
+    assert summary.renamed == [("a.txt", f"a.txt.{stamp}_2")]
 
     # 远程目录留空 -> 默认 /tmp；"~" 与 "~/inbox" 展开到用户主目录（本测试服务虚拟根 "/"）
     summary = core.upload_files(dict(profile, remote=""), plan_file, known_hosts_path=known_hosts)
@@ -279,6 +279,108 @@ def test_real_upload_folder_rename_conflicts_and_tilde(local_server, tmp_path):
 
     summary = core.upload_files(dict(profile, remote="~/inbox"), plan_file, known_hosts_path=known_hosts)
     assert summary.ok and (root / "inbox" / "a.txt").read_bytes() == b"hello world"
+
+
+def test_real_upload_large_file_pipelined(local_server, tmp_path):
+    """大文件（>100 个 32KB 写请求）走管道化写入，内容需完整且无临时文件残留。"""
+    server, root = local_server
+    known_hosts = str(tmp_path / "known_hosts")
+    profile = make_profile(server)
+
+    payload = os.urandom(4 * 1024 * 1024 + 12345)
+    src = tmp_path / "large.bin"
+    src.write_bytes(payload)
+    plan = core.build_plan([{"path": str(src), "is_dir": False}])
+
+    summary = core.upload_files(profile, plan, known_hosts_path=known_hosts)
+    assert summary.ok and summary.uploaded == 1 and summary.uploaded_bytes == len(payload)
+    target = root / "srv" / "app" / "large.bin"
+    assert target.read_bytes() == payload
+    assert not (root / "srv" / "app" / "large.bin.uploading").exists()
+
+
+def test_real_upload_parallel_segmented_large_file(local_server, tmp_path, monkeypatch):
+    server, root = local_server
+    known_hosts = str(tmp_path / "known_hosts")
+    profile = make_profile(server)
+
+    payload = os.urandom(9 * 1024 * 1024 + 777)  # 超过并行阈值，分成 5 个块
+    src = tmp_path / "parallel.bin"
+    src.write_bytes(payload)
+    plan = core.build_plan([{"path": str(src), "is_dir": False}])
+
+    calls = []
+    real_connect = core.connect_ssh
+
+    def counting_connect(*args, **kwargs):
+        client = real_connect(*args, **kwargs)
+        calls.append(client)
+        return client
+
+    monkeypatch.setattr(core, "connect_ssh", counting_connect)
+    summary = core.upload_files(profile, plan, known_hosts_path=known_hosts)
+    assert summary.ok and summary.uploaded == 1 and summary.uploaded_bytes == len(payload)
+    target = root / "srv" / "app" / "parallel.bin"
+    assert target.read_bytes() == payload
+    assert not (root / "srv" / "app" / "parallel.bin.uploading").exists()
+    assert len(calls) >= 2  # 真的建立了额外并行连接分段写入
+
+
+def test_real_upload_parallel_respects_rate_limit(local_server, tmp_path):
+    """并行上传同样受全局限速约束：总耗时不低于 大小/限速，进度速度不超限。"""
+    server, root = local_server
+    known_hosts = str(tmp_path / "known_hosts")
+    profile = make_profile(server)
+
+    rate = 16 * 1024 * 1024
+    payload = os.urandom(8 * 1024 * 1024 + 123)
+    src = tmp_path / "parallel_rate.bin"
+    src.write_bytes(payload)
+    plan = core.build_plan([{"path": str(src), "is_dir": False}])
+
+    progresses: list[core.ProgressInfo] = []
+    t0 = time.monotonic()
+    summary = core.upload_files(
+        profile,
+        plan,
+        known_hosts_path=known_hosts,
+        rate_bps=rate,
+        progress=progresses.append,
+    )
+    elapsed = time.monotonic() - t0
+    assert summary.ok and summary.uploaded_bytes == len(payload)
+    expected = len(payload) / rate
+    assert elapsed >= expected * 0.9, elapsed
+    assert max(p.speed_bps for p in progresses) <= rate * 1.2
+    assert (root / "srv" / "app" / "parallel_rate.bin").read_bytes() == payload
+    assert not (root / "srv" / "app" / "parallel_rate.bin.uploading").exists()
+
+
+def test_real_upload_parallel_cancel_cleans_temp(local_server, tmp_path):
+    server, root = local_server
+    known_hosts = str(tmp_path / "known_hosts")
+    profile = make_profile(server)
+
+    src = tmp_path / "parallel.bin"
+    src.write_bytes(os.urandom(9 * 1024 * 1024))
+    plan = core.build_plan([{"path": str(src), "is_dir": False}])
+    cancel = threading.Event()
+
+    def on_progress(info: core.ProgressInfo) -> None:
+        if info.done_bytes > 1024 * 1024:
+            cancel.set()
+
+    summary = core.upload_files(
+        profile,
+        plan,
+        known_hosts_path=known_hosts,
+        rate_bps=4 * 1024 * 1024,
+        cancel_event=cancel,
+        progress=on_progress,
+    )
+    assert summary.cancelled and summary.uploaded == 0 and summary.failed == []
+    assert not (root / "srv" / "app" / "parallel.bin").exists()
+    assert not (root / "srv" / "app" / "parallel.bin.uploading").exists()
 
 
 def test_real_upload_rate_limit_and_cancel(local_server, tmp_path):

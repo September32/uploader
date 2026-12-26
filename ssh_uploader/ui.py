@@ -26,6 +26,7 @@ from .core import (
     test_connection,
     upload_files,
 )
+from .dnd import register_file_drop
 from .resources import apply_window_icon, set_windows_app_user_model_id
 
 
@@ -408,7 +409,7 @@ class ConfigDialog(tk.Toplevel):
         self._refresh_list()
         names = [p["name"] for p in self.cfg["profiles"]]
         if names:
-            idx = names.index(self.cfg["current"]) if self.cfg.get("current") in names else 0
+            idx = names.index(self.cfg["current"]) if self.cfg["current"] in names else 0
             self.profiles_list.selection_set(idx)
             self._load_selected()
         else:
@@ -612,21 +613,19 @@ class ConfigDialog(tk.Toplevel):
         p = self.cfg["profiles"][idx]
         self._editing_name = p["name"]
         self.name_var.set(p["name"])
-        self.host_var.set(p.get("host", ""))
-        self.port_var.set(str(p.get("port", "22")))
-        self.user_var.set(p.get("user", ""))
-        self.pass_var.set(p.get("password", ""))
-        self.key_path_var.set(p.get("key_path", ""))
-        self.key_pass_var.set(p.get("key_pass", ""))
-        self.remote_var.set(p.get("remote", ""))
-        self.trust_var.set(bool(p.get("trust_new_host", True)))
-        mode = p.get("auth_mode") or ("key" if p.get("key_path") else "password")
-        self._set_mode(mode)
-        self._set_test_status("")
-        remote = p.get("remote", "")
+        self.host_var.set(p["host"])
+        self.port_var.set(str(p["port"]))
+        self.user_var.set(p["user"])
+        self.pass_var.set(p["password"])
+        self.key_path_var.set(p["key_path"])
+        self.key_pass_var.set(p["key_pass"])
+        remote = p["remote"]
         self._remote_hint_active = False
         self.remote_entry.config(foreground="")
         self.remote_var.set(remote)
+        self.trust_var.set(bool(p["trust_new_host"]))
+        self._set_mode(p["auth_mode"])
+        self._set_test_status("")
         if not remote:
             self._show_remote_hint()
 
@@ -908,6 +907,7 @@ class UploaderApp(tk.Tk):
         self.status_var = tk.StringVar(value="就绪")
 
         self._build_ui()
+        self._drop_target = register_file_drop(self, self._on_drop_paths)
         self._refresh_targets()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll_queue)
@@ -966,6 +966,7 @@ class UploaderApp(tk.Tk):
         self.remove_btn.pack(side=tk.LEFT, padx=(0, 6))
         self.clear_btn = ttk.Button(btn_row, text="清空", command=self._clear_items)
         self.clear_btn.pack(side=tk.LEFT)
+        ttk.Label(btn_row, text="可直接拖入文件或文件夹", foreground="#888").pack(side=tk.RIGHT)
         self.file_buttons = [self.add_files_btn, self.add_folder_btn, self.remove_btn, self.clear_btn]
 
         list_wrap = ttk.Frame(file_frame)
@@ -996,9 +997,14 @@ class UploaderApp(tk.Tk):
 
         log_frame = ttk.LabelFrame(self, text="日志")
         log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(4, 10))
-        self.log_text = tk.Text(log_frame, height=8, state=tk.DISABLED, wrap="word")
+        log_header = ttk.Frame(log_frame)
+        log_header.pack(fill=tk.X, padx=6, pady=(4, 0))
+        ttk.Button(log_header, text="清除日志", command=self._clear_log).pack(side=tk.RIGHT)
+        log_body = ttk.Frame(log_frame)
+        log_body.pack(fill=tk.BOTH, expand=True)
+        self.log_text = tk.Text(log_body, height=8, state=tk.DISABLED, wrap="word")
         self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(6, 0), pady=6)
-        log_sb = ttk.Scrollbar(log_frame, command=self.log_text.yview)
+        log_sb = ttk.Scrollbar(log_body, command=self.log_text.yview)
         log_sb.pack(side=tk.RIGHT, fill=tk.Y)
         self.log_text.config(yscrollcommand=log_sb.set)
 
@@ -1020,6 +1026,11 @@ class UploaderApp(tk.Tk):
         self.log_text.config(state=tk.NORMAL)
         self.log_text.insert(tk.END, f"[{time.strftime('%H:%M:%S')}] {text}\n")
         self.log_text.see(tk.END)
+        self.log_text.config(state=tk.DISABLED)
+
+    def _clear_log(self) -> None:
+        self.log_text.config(state=tk.NORMAL)
+        self.log_text.delete("1.0", tk.END)
         self.log_text.config(state=tk.DISABLED)
 
     def _poll_queue(self) -> None:
@@ -1181,24 +1192,47 @@ class UploaderApp(tk.Tk):
             q.put(("test_done", True, ""))
 
     # ---------- 文件列表 ----------
+    def _add_items(self, paths: list[str] | tuple[str, ...]) -> int:
+        """把本地路径加入待上传列表（已存在或目录自动识别），返回新增数量。"""
+        if self.uploading:
+            return 0
+        existing = {
+            (os.path.normpath(str(it["path"])), bool(it["is_dir"])) for it in self.items
+        }
+        added = 0
+        for raw in paths:
+            if not raw:
+                continue
+            p = os.path.normpath(str(raw))
+            is_dir = os.path.isdir(p)
+            key = (p, is_dir)
+            if key in existing:
+                continue
+            existing.add(key)
+            self.items.append({"path": p, "is_dir": is_dir})
+            added += 1
+        if added:
+            self._refresh_list()
+        return added
+
     def _add_files(self) -> None:
         if self.uploading:
             return
         paths = filedialog.askopenfilenames(parent=self, title="选择要上传的文件")
-        existing = {(it["path"], it["is_dir"]) for it in self.items}
-        for p in paths:
-            if (p, False) not in existing:
-                existing.add((p, False))
-                self.items.append({"path": p, "is_dir": False})
-        self._refresh_list()
+        self._add_items(paths)
 
     def _add_folder(self) -> None:
         if self.uploading:
             return
         p = filedialog.askdirectory(parent=self, title="选择要上传的文件夹")
-        if p and (p, True) not in {(it["path"], it["is_dir"]) for it in self.items}:
-            self.items.append({"path": p, "is_dir": True})
-            self._refresh_list()
+        if p:
+            self._add_items([p])
+
+    def _on_drop_paths(self, paths: list[str]) -> None:
+        if self.uploading:
+            self._append_log("正在上传，暂不能添加拖入的文件")
+            return
+        self._add_items(paths)
 
     def _remove_selected(self) -> None:
         if self.uploading:
@@ -1308,6 +1342,8 @@ class UploaderApp(tk.Tk):
             ):
                 return
             self.cancel_flag.set()
+        if self._drop_target is not None:
+            self._drop_target.close()
         self.destroy()
 
 
