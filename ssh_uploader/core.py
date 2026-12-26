@@ -666,6 +666,7 @@ class ProgressInfo:
     file_size: int = 0
     speed_bps: float = 0.0
     eta_seconds: float | None = None
+    elapsed_seconds: float = 0.0
     file_index: int = 0
     file_count: int = 0
 
@@ -789,6 +790,7 @@ def upload_with_sftp(
                     file_size=file_size,
                     speed_bps=speed,
                     eta_seconds=eta,
+                    elapsed_seconds=now - started,
                     file_index=file_index,
                     file_count=len(plan.files),
                 )

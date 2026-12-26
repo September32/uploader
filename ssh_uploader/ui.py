@@ -992,14 +992,13 @@ class UploaderApp(tk.Tk):
         action_frame.pack(fill=tk.X, padx=10, pady=4)
         self.upload_btn = ttk.Button(action_frame, text="开始上传", command=self._start_upload)
         self.upload_btn.pack(side=tk.LEFT, padx=(0, 6))
-        self.cancel_btn = ttk.Button(action_frame, text="取消", state=tk.DISABLED, command=self._cancel_upload)
+        self.cancel_btn = ttk.Button(action_frame, text="取消上传", state=tk.DISABLED, command=self._cancel_upload)
         self.cancel_btn.pack(side=tk.LEFT)
+        self.clear_log_btn = ttk.Button(action_frame, text="清除日志", command=self._clear_log)
+        self.clear_log_btn.pack(side=tk.RIGHT)
 
         log_frame = ttk.LabelFrame(self, text="日志")
         log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(4, 10))
-        log_header = ttk.Frame(log_frame)
-        log_header.pack(fill=tk.X, padx=6, pady=(4, 0))
-        ttk.Button(log_header, text="清除日志", command=self._clear_log).pack(side=tk.RIGHT)
         log_body = ttk.Frame(log_frame)
         log_body.pack(fill=tk.BOTH, expand=True)
         self.log_text = tk.Text(log_body, height=8, state=tk.DISABLED, wrap="word")
@@ -1065,6 +1064,7 @@ class UploaderApp(tk.Tk):
         parts.append(f"{fmt_size(p.done_bytes)} / {fmt_size(p.total_bytes)}")
         if p.speed_bps > 0:
             parts.append(f"{fmt_size(p.speed_bps)}/s")
+        parts.append("耗时 " + fmt_duration(p.elapsed_seconds))
         if p.eta_seconds is not None and p.fraction < 1.0:
             parts.append("剩余 " + fmt_duration(p.eta_seconds))
         self.status_var.set("  |  ".join(parts))
@@ -1080,16 +1080,11 @@ class UploaderApp(tk.Tk):
         if summary is None:
             return
         if summary.cancelled:
-            msg = (
-                f"已取消上传\n已上传 {summary.uploaded}/{summary.total_files} 个文件"
-                f"（{fmt_size(summary.uploaded_bytes)}），用时 {fmt_duration(summary.elapsed)}"
-            )
             self._append_log(
                 f"已取消上传：完成 {summary.uploaded}/{summary.total_files} 个文件，"
                 f"{fmt_size(summary.uploaded_bytes)}，用时 {fmt_duration(summary.elapsed)}"
             )
             self.status_var.set("已取消上传")
-            messagebox.showinfo("已取消", msg, parent=self)
             return
         if summary.failed:
             self._append_log(
