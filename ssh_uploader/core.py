@@ -34,6 +34,8 @@ PARALLEL_BLOCK_SIZE = 2 * 1024 * 1024
 MAX_PARALLEL_CONNECTIONS = 10
 # 限速时单次写入约 0.1 秒的数据量，避免低速下首次写入等待过久、进度和取消响应迟钝
 RATE_CHUNK_SECONDS = 0.1
+# SFTP 通道读写超时：避免连接半开/服务器无响应时 Paramiko 调用无限阻塞（取消仍会主动中断连接）
+SFTP_IO_TIMEOUT = 5.0
 
 LogFn = Callable[[str], None]
 ProgressFn = Callable[["ProgressInfo"], None]
@@ -338,6 +340,18 @@ def _close_quietly(obj: Any) -> None:
         pass
 
 
+def _open_sftp_session(client: paramiko.SSHClient, timeout: float = DEFAULT_TIMEOUT) -> Any:
+    """打开 SFTP 会话并设置通道读写超时，防止半开连接下无限阻塞。"""
+    session = client.open_sftp()
+    try:
+        io_timeout = max(1.0, min(float(timeout), SFTP_IO_TIMEOUT))
+        session.sock.settimeout(io_timeout)
+    except BaseException:
+        _close_quietly(session)
+        raise
+    return session
+
+
 def replace_remote_file(sftp: Any, tmp_path: str, remote_path: str) -> None:
     """用临时文件原子替换目标文件；服务器不支持 posix-rename 时退回 remove+rename。"""
     posix_rename = getattr(sftp, "posix_rename", None)
@@ -488,6 +502,107 @@ class _AnyEvent:
 def _check_cancel(cancel_event: threading.Event | None) -> None:
     if cancel_event is not None and cancel_event.is_set():
         raise UploadCancelled()
+
+
+class _PauseGate:
+    """线程安全的暂停闸门：暂停时阻塞调用线程，继续后放行，取消时抛出 UploadCancelled。
+
+    同时累计暂停时长，供进度耗时统计剔除暂停时间；多个并行上传线程共享同一实例。
+    """
+
+    def __init__(
+        self,
+        pause_event: threading.Event | None,
+        cancel_event: threading.Event | None,
+        clock: Callable[[], float],
+    ):
+        self.pause_event = pause_event
+        self.cancel_event = cancel_event
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._paused_since: float | None = None
+        self._paused_total = 0.0
+        self._ever_paused = False
+
+    def paused_ever(self) -> bool:
+        with self._lock:
+            return self._ever_paused
+
+    def paused_seconds(self) -> float:
+        with self._lock:
+            total = self._paused_total
+            if self._paused_since is not None:
+                total += max(0.0, self._clock() - self._paused_since)
+            return total
+
+    def _close_pause_interval(self) -> None:
+        with self._lock:
+            if self._paused_since is None:
+                return
+            self._paused_total += max(0.0, self._clock() - self._paused_since)
+            self._paused_since = None
+
+    def wait(self, abort_event: threading.Event | None = None) -> None:
+        """若已暂停则等待继续；取消立即抛出；abort_event 置位时安静返回。"""
+        _check_cancel(self.cancel_event)
+        if self.pause_event is None or not self.pause_event.is_set():
+            if self._paused_since is not None:
+                self._close_pause_interval()
+            return
+        while self.pause_event.is_set():
+            _check_cancel(self.cancel_event)
+            if abort_event is not None and abort_event.is_set():
+                # 其他连接出错导致中止：结束暂停计时后由调用方按 stop 退出
+                self._close_pause_interval()
+                return
+            now = self._clock()
+            with self._lock:
+                self._ever_paused = True
+                if self._paused_since is None:
+                    self._paused_since = now
+            # 休眠片段保持很短，暂停期间点击取消也能迅速响应
+            if self.cancel_event is not None:
+                self.cancel_event.wait(0.02)
+            else:
+                time.sleep(0.02)
+        self._close_pause_interval()
+
+
+class _ConnectionAborts:
+    """记录本次上传的 SSH 连接，取消时从独立线程强制关闭以打断阻塞的 Paramiko I/O。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._clients: list[paramiko.SSHClient] = []
+        self._aborted = False
+
+    def add(self, client: paramiko.SSHClient) -> None:
+        with self._lock:
+            if not self._aborted:
+                self._clients.append(client)
+                return
+        self._close_client(client)
+
+    def abort(self) -> None:
+        with self._lock:
+            self._aborted = True
+            clients = list(self._clients)
+            self._clients.clear()
+        for client in clients:
+            self._close_client(client)
+
+    @staticmethod
+    def _close_client(client: paramiko.SSHClient) -> None:
+        try:
+            transport = client.get_transport()
+            if transport is not None:
+                transport.close()
+        except Exception:
+            pass
+        try:
+            client.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -702,6 +817,7 @@ def upload_with_sftp(
     summary: UploadSummary | None = None,
     rate_bps: float = 0.0,
     cancel_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
     log: LogFn | None = None,
     progress: ProgressFn | None = None,
     chunk_size: int = CHUNK_SIZE,
@@ -709,6 +825,9 @@ def upload_with_sftp(
     progress_interval: float = PROGRESS_INTERVAL,
     now: Callable[[], float] = time.time,
     open_extra_sftp: Callable[[], Any] | None = None,
+    reconnect_sftp: Callable[[], Any] | None = None,
+    active_tmp: list[str | None] | None = None,
+    _pause_gate: _PauseGate | None = None,
     parallel_min_size: int = PARALLEL_MIN_FILE_SIZE,
     parallel_block_size: int = PARALLEL_BLOCK_SIZE,
     parallel_connections: int = MAX_PARALLEL_CONNECTIONS,
@@ -720,6 +839,11 @@ def upload_with_sftp(
     每个文件先写入 "<最终目标>.uploading" 临时文件，完成后再替换最终目标文件；
     取消或单文件失败时会清理临时文件，不会留下半截的目标文件，也不会破坏已有文件。
     单个文件失败会记录到 summary.failed 并继续上传其余文件；取消时抛出 UploadCancelled。
+
+    pause_event 置位时暂停上传（阻塞在写入循环中，保留连接与已写进度），清零后继续；
+    暂停期间耗时统计不累计暂停时间，取消在暂停中同样立即生效。
+    若提供 reconnect_sftp 且暂停后连接已断开，会重新连接并从头重传当前文件，
+    之前已完成的文件不会重传。
 
     大文件（>= parallel_min_size）在提供 open_extra_sftp 时按块拆给多条独立
     SSH/SFTP 连接并行写入同一临时文件的不同偏移，像 Beyond Compare 一样用并发
@@ -736,8 +860,9 @@ def upload_with_sftp(
     base = expand_remote_dir(sftp, normalize_remote_dir(remote_base) or DEFAULT_REMOTE_DIR)
     log(f"远程目录：{base}")
     dir_cache: set[str] = set()
+    gate = _pause_gate or _PauseGate(pause_event, cancel_event, clock)
     for rel_dir in plan.dirs:
-        _check_cancel(cancel_event)
+        gate.wait()
         ensure_remote_dir(sftp, remote_join(base, rel_dir), dir_cache)
 
     total = plan.total_bytes
@@ -790,7 +915,7 @@ def upload_with_sftp(
                     file_size=file_size,
                     speed_bps=speed,
                     eta_seconds=eta,
-                    elapsed_seconds=now - started,
+                    elapsed_seconds=max(0.0, now - started - gate.paused_seconds()),
                     file_index=file_index,
                     file_count=len(plan.files),
                 )
@@ -815,12 +940,13 @@ def upload_with_sftp(
         with open(item.local_path, "rb") as src, sftp.open(tmp_path, "wb") as dst:
             set_pipelined(dst)
             while True:
-                _check_cancel(cancel_event)
+                gate.wait()
                 data = src.read(chunk_size)
                 if not data:
                     break
                 n = len(data)
                 limiter.consume(n, cancel_event)
+                gate.wait()
                 dst.write(data)
                 with state_lock:
                     done += n
@@ -855,6 +981,7 @@ def upload_with_sftp(
                 with open(item.local_path, "rb") as src, wsftp.open(tmp_path, "r+") as dst:
                     set_pipelined(dst)
                     while True:
+                        gate.wait(stop)
                         if stop.is_set():
                             break
                         block = take_block()
@@ -865,6 +992,7 @@ def upload_with_sftp(
                         dst.seek(start)
                         remaining = length
                         while remaining > 0:
+                            gate.wait(stop)
                             if stop.is_set():
                                 break
                             data = src.read(min(chunk_size, remaining))
@@ -880,6 +1008,9 @@ def upload_with_sftp(
                                     raise
                                 # 其他连接出错触发的内部中止：安静退出
                                 return
+                            gate.wait(stop)
+                            if stop.is_set():
+                                break
                             dst.write(data)
                             remaining -= n
                             with state_lock:
@@ -890,6 +1021,9 @@ def upload_with_sftp(
                 if cancel_event is not None and cancel_event.is_set():
                     raise
             except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    # 取消时强制关闭连接会让阻塞中的读写/关闭抛错，统一按取消处理
+                    raise UploadCancelled() from exc
                 with error_lock:
                     errors.append((wsftp, exc))
                 abort.set()
@@ -920,7 +1054,11 @@ def upload_with_sftp(
             abort.set()
         finally:
             for t in threads:
-                t.join()
+                if cancelled or (cancel_event is not None and cancel_event.is_set()):
+                    # 取消时连接已被强制关闭，不让个别卡死的线程永久阻塞取消流程
+                    t.join(2.0)
+                else:
+                    t.join()
         if cancelled or (cancel_event is not None and cancel_event.is_set()):
             raise UploadCancelled()
         if errors:
@@ -964,7 +1102,12 @@ def upload_with_sftp(
 
     def close_extras() -> None:
         while extra_sftps:
-            _close_quietly(extra_sftps.pop())
+            conn = extra_sftps.pop()
+            if cancel_event is not None and cancel_event.is_set():
+                # 取消时连接可能卡在未完成响应上，放到后台关闭，不阻塞取消返回
+                threading.Thread(target=_close_quietly, args=(conn,), daemon=True).start()
+            else:
+                _close_quietly(conn)
 
     def open_extra_connections(count: int) -> tuple[list[Any], list[BaseException]]:
         opener = open_extra_sftp
@@ -1018,89 +1161,138 @@ def upload_with_sftp(
 
     try:
         for idx, item in enumerate(plan.files, 1):
+            gate.wait()
             _check_cancel(cancel_event)
             with state_lock:
                 state.update(index=idx, name=item.remote_rel, file_done=0, file_size=item.size)
-            requested_path = remote_join(base, item.remote_rel)
-            ensure_remote_dir(sftp, posixpath.dirname(requested_path), dir_cache)
-            tmp_path: str | None = None
-            try:
-                remote_path, renamed = resolve_remote_target(
-                    sftp, requested_path, timestamp=format_timestamp(now())
-                )
-                if renamed:
-                    log(
-                        f"目标已存在，重命名：{item.remote_rel} -> "
-                        f"{_relative_to_base(base, remote_path)}"
-                    )
-                log(f"[{idx}/{len(plan.files)}] 上传 {item.remote_rel}（{fmt_size(item.size)}）")
-                emit(force=True)
-                tmp_path = remote_path + PART_SUFFIX
-                use_parallel = (
-                    open_extra_sftp is not None
-                    and not parallel_disabled
-                    and parallel_connections > 1
-                    and item.size >= parallel_min_size
-                )
-                if use_parallel:
-                    block_size = max(1, int(parallel_block_size))
-                    wanted = min(
-                        max(1, int(parallel_connections)),
-                        (item.size + block_size - 1) // block_size,
-                    )
-                    needed = max(0, wanted - 1 - len(extra_sftps))
-                    if needed > 0 and not extra_unavailable:
-                        opened, failures = open_extra_connections(needed)
-                        extra_sftps.extend(opened)
-                        if failures:
-                            extra_unavailable = True
+            retried_after_reconnect = False
+            remote_path: str | None = None
+            renamed = False
+            while True:
+                tmp_path: str | None = None
+                try:
+                    requested_path = remote_join(base, item.remote_rel)
+                    ensure_remote_dir(sftp, posixpath.dirname(requested_path), dir_cache)
+                    if remote_path is None:
+                        # 首次解析后重连重传沿用同一目标路径，避免重新生成时间戳留下孤立临时文件
+                        remote_path, renamed = resolve_remote_target(
+                            sftp, requested_path, timestamp=format_timestamp(now())
+                        )
+                        if renamed:
                             log(
-                                f"有 {len(failures)} 条额外并行连接建立失败，改用 "
-                                f"{1 + len(extra_sftps)} 个连接继续：{format_ssh_error(failures[0])}"
+                                f"目标已存在，重命名：{item.remote_rel} -> "
+                                f"{_relative_to_base(base, remote_path)}"
                             )
-                    workers = [sftp] + extra_sftps[: max(0, wanted - 1)]
-                    if len(workers) <= 1:
-                        upload_single(item, tmp_path)
+                    log(
+                        f"[{idx}/{len(plan.files)}] 上传 {item.remote_rel}（{fmt_size(item.size)}）"
+                    )
+                    emit(force=True)
+                    tmp_path = remote_path + PART_SUFFIX
+                    if active_tmp is not None:
+                        active_tmp[0] = tmp_path
+                    use_parallel = (
+                        open_extra_sftp is not None
+                        and not parallel_disabled
+                        and parallel_connections > 1
+                        and item.size >= parallel_min_size
+                    )
+                    if use_parallel:
+                        block_size = max(1, int(parallel_block_size))
+                        wanted = min(
+                            max(1, int(parallel_connections)),
+                            (item.size + block_size - 1) // block_size,
+                        )
+                        needed = max(0, wanted - 1 - len(extra_sftps))
+                        if needed > 0 and not extra_unavailable:
+                            opened, failures = open_extra_connections(needed)
+                            extra_sftps.extend(opened)
+                            if failures:
+                                extra_unavailable = True
+                                log(
+                                    f"有 {len(failures)} 条额外并行连接建立失败，改用 "
+                                    f"{1 + len(extra_sftps)} 个连接继续：{format_ssh_error(failures[0])}"
+                                )
+                        workers = [sftp] + extra_sftps[: max(0, wanted - 1)]
+                        if len(workers) <= 1:
+                            upload_single(item, tmp_path)
+                        else:
+                            _check_cancel(cancel_event)
+                            log(f"大文件并行上传：{len(workers)} 个连接，分块 {fmt_size(block_size)}")
+                            # 先创建空临时文件，各连接再用 "r+" 打开并写入各自负责的偏移区间
+                            with sftp.open(tmp_path, "wb"):
+                                pass
+                            try:
+                                upload_parallel(item, tmp_path, workers)
+                            except UploadCancelled:
+                                raise
+                            except _ParallelUploadError as exc:
+                                # 例如服务器不支持多句柄 r+ 写入：退回单连接从头重传
+                                log(f"并行上传失败，改用单连接重试：{format_ssh_error(exc.cause)}")
+                                if exc.disable_parallel:
+                                    parallel_disabled = True
+                                    extra_unavailable = True
+                                    close_extras()
+                                rollback_current_file()
+                                upload_single(item, tmp_path)
                     else:
-                        _check_cancel(cancel_event)
-                        log(f"大文件并行上传：{len(workers)} 个连接，分块 {fmt_size(block_size)}")
-                        # 先创建空临时文件，各连接再用 "r+" 打开并写入各自负责的偏移区间
-                        with sftp.open(tmp_path, "wb"):
-                            pass
+                        upload_single(item, tmp_path)
+                    replace_remote_file(sftp, tmp_path, remote_path)
+                except UploadCancelled:
+                    if tmp_path is not None:
+                        _remove_quietly(sftp, tmp_path)
+                    raise
+                except Exception as exc:
+                    if tmp_path is not None:
+                        _remove_quietly(sftp, tmp_path)
+                    if cancel_event is not None and cancel_event.is_set():
+                        # 取消时强制关闭连接导致的 I/O 异常统一按取消处理，避免误记为失败
+                        raise UploadCancelled() from exc
+                    if active_tmp is not None:
+                        active_tmp[0] = None
+                    rollback_current_file()
+                    if (
+                        reconnect_sftp is not None
+                        and not retried_after_reconnect
+                        and gate.paused_ever()
+                        and not (cancel_event is not None and cancel_event.is_set())
+                    ):
+                        # 暂停期间连接可能已被服务器/NAT 断开：重连并从头重传当前文件
+                        retried_after_reconnect = True
+                        close_extras()
+                        log(
+                            f"暂停后连接已断开，正在重新连接并重传当前文件：{item.remote_rel}"
+                            f"（{format_ssh_error(exc)}）"
+                        )
+                        emit(force=True)
                         try:
-                            upload_parallel(item, tmp_path, workers)
+                            _close_quietly(sftp)
+                            sftp = reconnect_sftp()
+                            dir_cache.clear()
+                            extra_unavailable = False
                         except UploadCancelled:
                             raise
-                        except _ParallelUploadError as exc:
-                            # 例如服务器不支持多句柄 r+ 写入：退回单连接从头重传
-                            log(f"并行上传失败，改用单连接重试：{format_ssh_error(exc.cause)}")
-                            if exc.disable_parallel:
-                                parallel_disabled = True
-                                extra_unavailable = True
-                                close_extras()
-                            rollback_current_file()
-                            upload_single(item, tmp_path)
+                        except Exception as reconnect_exc:
+                            reconnect_message = format_ssh_error(reconnect_exc)
+                            reconnect_sftp = None
+                            summary.failed.append((item.remote_rel, reconnect_message))
+                            log(f"失败：{item.remote_rel} - 重连失败：{reconnect_message}")
+                            emit(force=True)
+                            break
+                        continue
+                    message = format_ssh_error(exc)
+                    summary.failed.append((item.remote_rel, message))
+                    log(f"失败：{item.remote_rel} - {message}")
+                    emit(force=True)
+                    break
                 else:
-                    upload_single(item, tmp_path)
-                replace_remote_file(sftp, tmp_path, remote_path)
-            except UploadCancelled:
-                if tmp_path is not None:
-                    _remove_quietly(sftp, tmp_path)
-                raise
-            except Exception as exc:
-                if tmp_path is not None:
-                    _remove_quietly(sftp, tmp_path)
-                rollback_current_file()
-                message = format_ssh_error(exc)
-                summary.failed.append((item.remote_rel, message))
-                log(f"失败：{item.remote_rel} - {message}")
-                emit(force=True)
-                continue
-            if renamed:
-                summary.renamed.append((item.remote_rel, _relative_to_base(base, remote_path)))
-            summary.uploaded += 1
-            summary.uploaded_bytes += item.size
-            emit(force=True)
+                    if active_tmp is not None:
+                        active_tmp[0] = None
+                    if renamed:
+                        summary.renamed.append((item.remote_rel, _relative_to_base(base, remote_path)))
+                    summary.uploaded += 1
+                    summary.uploaded_bytes += item.size
+                    emit(force=True)
+                    break
 
         return summary
     finally:
@@ -1135,6 +1327,7 @@ def upload_files(
     known_hosts_path: str,
     rate_bps: float = 0.0,
     cancel_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
     log: LogFn | None = None,
     progress: ProgressFn | None = None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -1143,6 +1336,9 @@ def upload_files(
     """连接服务器并上传计划中的所有文件，返回上传摘要。
 
     连接/准备阶段的错误会抛出；连接成功后的取消与单文件失败通过摘要返回。
+    pause_event 用于暂停/继续当前会话内的上传；暂停后若连接断开，
+    恢复时会自动重连并重传当前文件（已完成文件不重传）。
+    取消时会强制关闭所有活动连接以打断阻塞中的读写/等待，尽快返回取消摘要。
     """
     log = log or (lambda _msg: None)
     if not plan.files:
@@ -1159,45 +1355,151 @@ def upload_files(
     )
 
     started = time.monotonic()
+    pause_gate = _PauseGate(pause_event, cancel_event, time.monotonic)
     summary = UploadSummary(
         total_files=len(plan.files),
         total_bytes=plan.total_bytes,
         duplicates=list(plan.duplicates),
     )
-    ssh = connect_ssh(profile, known_hosts_path=known_hosts_path, timeout=timeout, log=log)
+    ssh: paramiko.SSHClient | None = None
+    sftp: Any = None
+    active_tmp: list[str | None] = [None]
+    aborts = _ConnectionAborts()
+    watch_stop = threading.Event()
+
+    def watch_cancel() -> None:
+        assert cancel_event is not None
+        while not watch_stop.is_set():
+            if cancel_event.wait(0.05):
+                if not watch_stop.is_set():
+                    aborts.abort()
+                return
+
+    if cancel_event is not None:
+        threading.Thread(target=watch_cancel, daemon=True, name="upload-cancel-watch").start()
+
+    def cleanup_orphan_tmp(path: str) -> threading.Thread:
+        """取消时连接已被强制关闭，用独立短连接尽力删除残留的 .uploading 文件。"""
+
+        def worker() -> None:
+            cleanup_ssh: paramiko.SSHClient | None = None
+            try:
+                cleanup_timeout = max(1.0, min(float(timeout), 4.0))
+                cleanup_ssh = connect_ssh(
+                    profile, known_hosts_path=known_hosts_path, timeout=cleanup_timeout
+                )
+                cleanup_sftp = _open_sftp_session(cleanup_ssh, timeout=cleanup_timeout)
+                try:
+                    deadline = time.monotonic() + 1.5
+                    while True:
+                        try:
+                            cleanup_sftp.remove(path)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.1)
+                            continue
+                        break
+                finally:
+                    _close_quietly(cleanup_sftp)
+            except Exception as exc:
+                log(
+                    f"取消后清理临时文件失败（服务器上可能残留 {PART_SUFFIX} 文件）："
+                    f"{format_ssh_error(exc)}"
+                )
+            else:
+                log(f"已清理未完成的临时文件：{path}")
+            finally:
+                if cleanup_ssh is not None:
+                    _close_quietly(cleanup_ssh)
+
+        thread = threading.Thread(target=worker, daemon=True, name="upload-cleanup")
+        thread.start()
+        return thread
+
+    def connect_session() -> tuple[paramiko.SSHClient, Any]:
+        client = connect_ssh(profile, known_hosts_path=known_hosts_path, timeout=timeout, log=log)
+        aborts.add(client)
+        try:
+            transport = client.get_transport()
+            if transport is not None:
+                key = transport.get_remote_server_key()
+                log(f"连接成功（主机密钥 {key.get_name()} {host_key_fingerprint(key)}）")
+            _check_cancel(cancel_event)
+            session = _open_sftp_session(client, timeout)
+        except BaseException:
+            _close_quietly(client)
+            raise
+        return client, session
+
+    def reconnect_sftp() -> Any:
+        nonlocal ssh, sftp
+        old_ssh = ssh
+        ssh = None
+        if sftp is not None:
+            _close_quietly(sftp)
+            sftp = None
+        _close_quietly(old_ssh)
+        _check_cancel(cancel_event)
+        new_ssh, new_sftp = connect_session()
+        ssh, sftp = new_ssh, new_sftp
+        return new_sftp
 
     def open_extra_sftp() -> Any:
         # 供大文件分段并行上传使用的额外独立 SSH/SFTP 连接
         extra_ssh = connect_ssh(profile, known_hosts_path=known_hosts_path, timeout=timeout)
+        aborts.add(extra_ssh)
         try:
-            extra_sftp = extra_ssh.open_sftp()
+            extra_sftp = _open_sftp_session(extra_ssh, timeout)
         except BaseException:
             _close_quietly(extra_ssh)
             raise
         return _ExtraSFTP(extra_sftp, extra_ssh)
 
+    cleanup_thread: threading.Thread | None = None
     try:
-        transport = ssh.get_transport()
-        if transport is not None:
-            key = transport.get_remote_server_key()
-            log(f"连接成功（主机密钥 {key.get_name()} {host_key_fingerprint(key)}）")
-        _check_cancel(cancel_event)
-        with ssh.open_sftp() as sftp:
-            upload_with_sftp(
-                sftp,
-                profile.get("remote", ""),
-                plan,
-                summary=summary,
-                rate_bps=rate_bps,
-                cancel_event=cancel_event,
-                log=log,
-                progress=progress,
-                now=now,
-                open_extra_sftp=open_extra_sftp,
-            )
+        ssh, sftp = connect_session()
+        upload_with_sftp(
+            sftp,
+            profile.get("remote", ""),
+            plan,
+            summary=summary,
+            rate_bps=rate_bps,
+            cancel_event=cancel_event,
+            pause_event=pause_event,
+            log=log,
+            progress=progress,
+            now=now,
+            open_extra_sftp=open_extra_sftp,
+            reconnect_sftp=reconnect_sftp,
+            active_tmp=active_tmp,
+            _pause_gate=pause_gate,
+        )
     except UploadCancelled:
         summary.cancelled = True
+    except Exception:
+        if cancel_event is not None and cancel_event.is_set():
+            summary.cancelled = True
+        else:
+            raise
     finally:
-        _close_quietly(ssh)
-        summary.elapsed = time.monotonic() - started
+        watch_stop.set()
+        if summary.cancelled:
+            # 直接中断连接，不能依赖监视线程在 watch_stop 置位前抢先调度。
+            aborts.abort()
+            if active_tmp[0]:
+                cleanup_thread = cleanup_orphan_tmp(active_tmp[0])
+        else:
+            if sftp is not None:
+                _close_quietly(sftp)
+            if ssh is not None:
+                _close_quietly(ssh)
+        summary.elapsed = max(
+            0.0, time.monotonic() - started - pause_gate.paused_seconds()
+        )
+    if cleanup_thread is not None:
+        # 本地/正常网络下清理通常立即完成；较慢时不等它，由后台线程继续
+        cleanup_thread.join(0.3)
     return summary

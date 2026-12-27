@@ -31,11 +31,39 @@ class _Server(paramiko.ServerInterface):
         return paramiko.AUTH_FAILED
 
 
+class _SlowFile:
+    """包装服务端文件对象，每次写入增加延迟，用于模拟慢速/卡顿的服务器。"""
+
+    def __init__(self, fileobj, delay: float):
+        self._file = fileobj
+        self._delay = delay
+
+    def write(self, data):
+        time.sleep(self._delay)
+        return self._file.write(data)
+
+    def flush(self):
+        return self._file.flush()
+
+    def seek(self, *args):
+        return self._file.seek(*args)
+
+    def tell(self):
+        return self._file.tell()
+
+    def read(self, *args):
+        return self._file.read(*args)
+
+    def close(self):
+        return self._file.close()
+
+
 class _RootedSFTP(paramiko.SFTPServerInterface):
     """把虚拟根目录 "/" 映射到本地 root 目录，模拟 chroot 后的用户主目录。"""
 
     def __init__(self, server, *args, **kwargs):
         self.root = os.path.abspath(kwargs.pop("root"))
+        self.write_delay = float(kwargs.pop("write_delay", 0.0))
         super().__init__(server, *args, **kwargs)
 
     def _real(self, path):
@@ -95,45 +123,74 @@ class _RootedSFTP(paramiko.SFTPServerInterface):
         except OSError as exc:
             return paramiko.SFTPServer.convert_errno(exc.errno)
         handle = paramiko.SFTPHandle(flags)
-        handle.readfile = fobj
-        handle.writefile = fobj
+        if self.write_delay > 0:
+            slowed = _SlowFile(fobj, self.write_delay)
+            handle.readfile = slowed
+            handle.writefile = slowed
+        else:
+            handle.readfile = fobj
+            handle.writefile = fobj
         handle.filename = path
         return handle
 
 
 class LocalSFTPServer:
-    def __init__(self, root: str, username: str = "tester", password: str = "secret"):
+    def __init__(
+        self,
+        root: str,
+        username: str = "tester",
+        password: str = "secret",
+        write_delay: float = 0.0,
+    ):
         self.root = os.path.abspath(root)
         self.host_key = paramiko.RSAKey.generate(2048)
         self._username = username
         self._password = password
+        self._write_delay = write_delay
         self._sock = socket.socket()
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind(("127.0.0.1", 0))
         self._sock.listen(10)
+        self._sock.settimeout(0.2)
         self.port = self._sock.getsockname()[1]
         self._transports: list[paramiko.Transport] = []
         self._stop = False
-        threading.Thread(target=self._accept_loop, daemon=True).start()
+        self._threads: list[threading.Thread] = []
+        accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._threads.append(accept_thread)
+        accept_thread.start()
 
     def _accept_loop(self):
         while not self._stop:
             try:
                 conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 break
-            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+            t = threading.Thread(target=self._handle, args=(conn,), daemon=True)
+            self._threads.append(t)
+            t.start()
 
     def _handle(self, conn):
         transport = paramiko.Transport(conn)
         transport.add_server_key(self.host_key)
         transport.set_subsystem_handler(
-            "sftp", paramiko.SFTPServer, _RootedSFTP, root=self.root
+            "sftp",
+            paramiko.SFTPServer,
+            _RootedSFTP,
+            root=self.root,
+            write_delay=self._write_delay,
         )
         self._transports.append(transport)
         try:
             transport.start_server(server=_Server(self._username, self._password))
-            chan = transport.accept(30)
+            chan = None
+            deadline = time.monotonic() + 30
+            while transport.is_active() and not self._stop and time.monotonic() < deadline:
+                chan = transport.accept(0.1)
+                if chan is not None:
+                    break
             if chan is None:
                 return
             while transport.is_active() and not self._stop:
@@ -146,17 +203,31 @@ class LocalSFTPServer:
             except Exception:
                 pass
 
+    def drop_connections(self):
+        """断开当前所有已建立的会话（监听仍保留），用于模拟暂停期间连接被服务器/NAT 断开。"""
+        transports = list(self._transports)
+        self._transports.clear()
+        for transport in transports:
+            try:
+                transport.close()
+            except Exception:
+                pass
+
     def stop(self):
         self._stop = True
         try:
             self._sock.close()
         except OSError:
             pass
-        for transport in self._transports:
+        for transport in list(self._transports):
             try:
                 transport.close()
             except Exception:
                 pass
+        # 尽量回收服务端线程，避免 daemon 线程跨用例残留
+        for t in list(self._threads):
+            if t is not threading.current_thread():
+                t.join(timeout=1.0)
 
 
 @pytest.fixture
@@ -427,3 +498,182 @@ def test_real_upload_rate_limit_and_cancel(local_server, tmp_path):
     assert summary.cancelled and summary.uploaded == 0 and summary.failed == []
     assert existing.read_bytes() == b"OLD-BIG"
     assert not (root / "srv" / "app" / "big.bin.uploading").exists()
+
+
+def test_real_upload_parallel_pause_and_resume(local_server, tmp_path):
+    """大文件并行上传中途暂停，期间不再写入数据，继续后内容完整。"""
+    server, root = local_server
+    known_hosts = str(tmp_path / "known_hosts")
+    profile = make_profile(server)
+
+    payload = os.urandom(9 * 1024 * 1024 + 777)
+    src = tmp_path / "parallel_pause.bin"
+    src.write_bytes(payload)
+    plan = core.build_plan([{"path": str(src), "is_dir": False}])
+
+    pause = threading.Event()
+    progresses: list[core.ProgressInfo] = []
+    paused_once = threading.Event()
+    pause_started = [0.0]
+    pause_duration = [0.0]
+    wall_elapsed = [0.0]
+
+    def on_progress(info: core.ProgressInfo) -> None:
+        progresses.append(info)
+        if info.done_bytes >= 1024 * 1024 and not paused_once.is_set():
+            paused_once.set()
+            pause_started[0] = time.monotonic()
+            pause.set()
+
+    result: dict = {}
+
+    def run() -> None:
+        started = time.monotonic()
+        try:
+            result["summary"] = core.upload_files(
+                profile,
+                plan,
+                known_hosts_path=known_hosts,
+                rate_bps=8 * 1024 * 1024,
+                pause_event=pause,
+                progress=on_progress,
+            )
+        except BaseException as exc:  # pragma: no cover - 失败时输出
+            result["error"] = exc
+        wall_elapsed[0] = time.monotonic() - started
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert paused_once.wait(5)
+    time.sleep(0.35)
+    snapshot = progresses[-1].done_bytes
+    count = len(progresses)
+    assert snapshot < len(payload)
+    time.sleep(0.2)
+    assert progresses[-1].done_bytes == snapshot
+    assert len(progresses) == count
+    assert thread.is_alive()
+    pause_duration[0] = time.monotonic() - pause_started[0]
+    pause.clear()
+    thread.join(15)
+    assert not thread.is_alive()
+    assert "error" not in result, result.get("error")
+    summary = result["summary"]
+    assert summary.ok and summary.uploaded == 1 and summary.uploaded_bytes == len(payload)
+    target = root / "srv" / "app" / "parallel_pause.bin"
+    assert target.read_bytes() == payload
+    assert not (root / "srv" / "app" / "parallel_pause.bin.uploading").exists()
+    assert wall_elapsed[0] - summary.elapsed >= pause_duration[0] - 0.1
+
+
+def test_real_upload_pause_reconnects_after_connection_loss(local_server, tmp_path):
+    """暂停期间连接被断开：继续时自动重连并重传当前文件。"""
+    server, root = local_server
+    known_hosts = str(tmp_path / "known_hosts")
+    profile = make_profile(server)
+
+    payload = os.urandom(120_000)
+    src = tmp_path / "resume.bin"
+    src.write_bytes(payload)
+    plan = core.build_plan([{"path": str(src), "is_dir": False}])
+
+    pause = threading.Event()
+    reached = threading.Event()
+
+    def on_progress(info: core.ProgressInfo) -> None:
+        if info.done_bytes >= 20_000 and not reached.is_set():
+            reached.set()
+            pause.set()
+
+    logs: list[str] = []
+    result: dict = {}
+
+    def run() -> None:
+        try:
+            result["summary"] = core.upload_files(
+                profile,
+                plan,
+                known_hosts_path=known_hosts,
+                rate_bps=160_000,
+                pause_event=pause,
+                progress=on_progress,
+                log=logs.append,
+            )
+        except BaseException as exc:  # pragma: no cover - 失败时输出
+            result["error"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert reached.wait(5)
+    time.sleep(0.25)
+    server.drop_connections()
+    time.sleep(0.1)
+    pause.clear()
+    thread.join(10)
+    assert not thread.is_alive()
+    assert "error" not in result, result.get("error")
+    summary = result["summary"]
+    assert summary.ok and summary.uploaded == 1 and summary.uploaded_bytes == len(payload)
+    assert summary.failed == []
+    target = root / "srv" / "app" / "resume.bin"
+    assert target.read_bytes() == payload
+    assert not (root / "srv" / "app" / "resume.bin.uploading").exists()
+    assert any("重新连接并重传当前文件" in line for line in logs)
+
+
+def test_real_upload_cancel_while_paused_is_prompt_with_slow_server(tmp_path):
+    """暂停中取消不能卡在未完成写请求/关闭句柄上：即使服务器每次写入都很慢也要迅速返回。"""
+    root = tmp_path / "remote_root_slow"
+    root.mkdir()
+    server = LocalSFTPServer(str(root), write_delay=0.25)
+    try:
+        known_hosts = str(tmp_path / "known_hosts")
+        profile = make_profile(server)
+        payload = os.urandom(12 * 1024 * 1024)
+        src = tmp_path / "slow.bin"
+        src.write_bytes(payload)
+        plan = core.build_plan([{"path": str(src), "is_dir": False}])
+
+        pause = threading.Event()
+        cancel = threading.Event()
+        reached = threading.Event()
+        logs: list[str] = []
+
+        def on_progress(info: core.ProgressInfo) -> None:
+            if info.done_bytes >= 512 * 1024 and not reached.is_set():
+                reached.set()
+                pause.set()
+
+        result: dict = {}
+
+        def run() -> None:
+            try:
+                result["summary"] = core.upload_files(
+                    profile,
+                    plan,
+                    known_hosts_path=known_hosts,
+                    pause_event=pause,
+                    cancel_event=cancel,
+                    progress=on_progress,
+                    log=logs.append,
+                )
+            except BaseException as exc:  # pragma: no cover - 失败时输出
+                result["error"] = exc
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        assert reached.wait(10)
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        cancel.set()
+        thread.join(3.0)
+        elapsed = time.monotonic() - t0
+        assert not thread.is_alive(), "取消被阻塞，未能及时返回"
+        assert elapsed < 2.0, elapsed
+        assert "error" not in result, result.get("error")
+        summary = result["summary"]
+        assert summary.cancelled and summary.uploaded == 0
+        assert not (root / "srv" / "app" / "slow.bin").exists()
+    finally:
+        server.stop()
+        time.sleep(0.1)

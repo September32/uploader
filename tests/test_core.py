@@ -728,6 +728,158 @@ def test_upload_files_rejects_empty_plan_without_connecting(tmp_path):
         )
 
 
+def test_upload_files_cancel_closes_connection_even_if_watcher_is_behind(monkeypatch, tmp_path):
+    f = make_file(tmp_path / "cancel.bin", b"x")
+    plan = core.build_plan([{"path": str(f), "is_dir": False}])
+    watcher_waiting = threading.Event()
+    release_watcher = threading.Event()
+
+    class DelayedCancel:
+        def is_set(self):
+            return True
+
+        def wait(self, _timeout=None):
+            watcher_waiting.set()
+            release_watcher.wait(2)
+            return True
+
+    class FakeClient:
+        closed = False
+
+        def get_transport(self):
+            return None
+
+        def close(self):
+            self.closed = True
+
+    client = FakeClient()
+
+    def connect(*_args, **_kwargs):
+        assert watcher_waiting.wait(1)
+        return client
+
+    monkeypatch.setattr(core, "connect_ssh", connect)
+    monkeypatch.setattr(core, "_open_sftp_session", lambda *_args, **_kwargs: FakeSFTP())
+
+    try:
+        summary = core.upload_files(
+            {"host": "127.0.0.1", "user": "u", "auth_mode": "password", "password": "p"},
+            plan,
+            known_hosts_path=str(tmp_path / "known_hosts"),
+            cancel_event=DelayedCancel(),
+        )
+        assert watcher_waiting.is_set()
+        assert summary.cancelled
+        assert client.closed
+    finally:
+        release_watcher.set()
+
+
+def test_pause_and_resume_upload_preserves_progress_and_excludes_pause_time(tmp_path):
+    data = bytes(range(64))
+    f = make_file(tmp_path / "p.bin", data)
+    plan = core.build_plan([{"path": str(f), "is_dir": False}])
+    sftp = FakeSFTP()
+    pause = threading.Event()
+    reached = threading.Event()
+    writes = [0]
+    triggered = [False]
+
+    def on_write(_path: str, n: int) -> None:
+        writes[0] += n
+        if writes[0] >= 8 and not triggered[0]:
+            triggered[0] = True
+            pause.set()
+            reached.set()
+
+    sftp.on_write = on_write
+    progresses: list[core.ProgressInfo] = []
+    result: dict = {}
+    wall = [0.0]
+
+    def run() -> None:
+        t0 = time.monotonic()
+        try:
+            result["summary"] = core.upload_with_sftp(
+                sftp,
+                "data",
+                plan,
+                pause_event=pause,
+                progress=progresses.append,
+                chunk_size=4,
+                progress_interval=0,
+            )
+        except BaseException as exc:  # pragma: no cover - 失败时输出
+            result["error"] = exc
+        wall[0] = time.monotonic() - t0
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert reached.wait(2)
+    time.sleep(0.3)
+    assert thread.is_alive()
+    assert writes[0] == 8
+    assert "/home/user/data/p.bin" not in sftp.files
+    pause.clear()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert "error" not in result, result.get("error")
+    summary = result["summary"]
+    assert summary.ok and summary.uploaded == 1 and summary.uploaded_bytes == len(data)
+    assert sftp.files["/home/user/data/p.bin"] == data
+    assert "/home/user/data/p.bin.uploading" not in sftp.files
+    assert writes[0] == len(data)
+    assert wall[0] >= 0.25
+    # 进度里的耗时剔除暂停时间
+    assert progresses[-1].elapsed_seconds <= wall[0] - 0.2
+
+
+def test_cancel_while_paused_cleans_temp_and_preserves_target(tmp_path):
+    f = make_file(tmp_path / "p.bin", b"z" * 64)
+    plan = core.build_plan([{"path": str(f), "is_dir": False}])
+    sftp = FakeSFTP()
+    sftp.dirs.add("/home/user/out")
+    sftp.files["/home/user/out/p.bin"] = b"old"
+    pause = threading.Event()
+    cancel = threading.Event()
+    reached = threading.Event()
+    writes = [0]
+
+    def on_write(_path: str, n: int) -> None:
+        writes[0] += n
+        if writes[0] >= 8 and not reached.is_set():
+            pause.set()
+            reached.set()
+
+    sftp.on_write = on_write
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            core.upload_with_sftp(
+                sftp,
+                "out",
+                plan,
+                cancel_event=cancel,
+                pause_event=pause,
+                chunk_size=4,
+                progress_interval=0,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert reached.wait(2)
+    time.sleep(0.15)
+    t0 = time.monotonic()
+    cancel.set()
+    thread.join(2)
+    assert not thread.is_alive() and time.monotonic() - t0 < 1.0
+    assert len(errors) == 1 and isinstance(errors[0], core.UploadCancelled)
+    assert sftp.files == {"/home/user/out/p.bin": b"old"}
+
+
 # ---------------------------------------------------------------------------
 # 连接参数与错误信息
 # ---------------------------------------------------------------------------

@@ -899,7 +899,10 @@ class UploaderApp(tk.Tk):
         self.items: list[dict[str, Any]] = []
         self.msg_q: queue.Queue = queue.Queue()
         self.cancel_flag = threading.Event()
+        self.pause_flag = threading.Event()
         self.uploading = False
+        self.paused = False
+        self._last_progress: ProgressInfo | None = None
 
         self.target_var = tk.StringVar()
         self.speed_var = tk.StringVar(value="1024")
@@ -992,7 +995,13 @@ class UploaderApp(tk.Tk):
         action_frame.pack(fill=tk.X, padx=10, pady=4)
         self.upload_btn = ttk.Button(action_frame, text="开始上传", command=self._start_upload)
         self.upload_btn.pack(side=tk.LEFT, padx=(0, 6))
-        self.cancel_btn = ttk.Button(action_frame, text="取消上传", state=tk.DISABLED, command=self._cancel_upload)
+        self.pause_btn = ttk.Button(
+            action_frame, text="暂停上传", state=tk.DISABLED, command=self._toggle_pause
+        )
+        self.pause_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.cancel_btn = ttk.Button(
+            action_frame, text="取消上传", state=tk.DISABLED, command=self._cancel_upload
+        )
         self.cancel_btn.pack(side=tk.LEFT)
         self.clear_log_btn = ttk.Button(action_frame, text="清除日志", command=self._clear_log)
         self.clear_log_btn.pack(side=tk.RIGHT)
@@ -1009,9 +1018,8 @@ class UploaderApp(tk.Tk):
 
     def _set_busy(self, busy: bool) -> None:
         self.upload_btn.config(state=tk.DISABLED if busy else tk.NORMAL)
-        self.cancel_btn.config(
-            state=tk.NORMAL if busy else tk.DISABLED, text="取消", command=self._cancel_upload
-        )
+        self.pause_btn.config(state=tk.NORMAL if busy else tk.DISABLED, text="暂停上传")
+        self.cancel_btn.config(state=tk.NORMAL if busy else tk.DISABLED, text="取消上传")
         for btn in self.file_buttons:
             btn.config(state=tk.DISABLED if busy else tk.NORMAL)
         self.target_combo.config(state=tk.DISABLED if busy else "readonly")
@@ -1054,8 +1062,7 @@ class UploaderApp(tk.Tk):
             pass
         self.after(100, self._poll_queue)
 
-    def _apply_progress(self, p: ProgressInfo) -> None:
-        self.progress["value"] = p.fraction * 100.0
+    def _progress_text(self, p: ProgressInfo, paused: bool = False) -> str:
         name = p.current_file.rsplit("/", 1)[-1] if p.current_file else ""
         parts: list[str] = []
         if p.file_index:
@@ -1067,10 +1074,42 @@ class UploaderApp(tk.Tk):
         parts.append("耗时 " + fmt_duration(p.elapsed_seconds))
         if p.eta_seconds is not None and p.fraction < 1.0:
             parts.append("剩余 " + fmt_duration(p.eta_seconds))
-        self.status_var.set("  |  ".join(parts))
+        if paused:
+            parts.append("已暂停")
+        return "  |  ".join(parts)
+
+    def _apply_progress(self, p: ProgressInfo) -> None:
+        self._last_progress = p
+        # 暂停期间冻结进度显示，避免队列中残留的旧进度覆盖“已暂停”状态
+        if self.paused:
+            return
+        self.progress["value"] = p.fraction * 100.0
+        self.status_var.set(self._progress_text(p))
+
+    def _toggle_pause(self) -> None:
+        if not self.uploading:
+            return
+        if not self.paused:
+            self.paused = True
+            self.pause_flag.set()
+            self.pause_btn.config(text="继续上传")
+            self._append_log("已暂停上传")
+            if self._last_progress is not None:
+                self.status_var.set(self._progress_text(self._last_progress, paused=True))
+            else:
+                self.status_var.set("已暂停上传，等待继续")
+        else:
+            self.paused = False
+            self.pause_flag.clear()
+            self.pause_btn.config(text="暂停上传")
+            self._append_log("继续上传")
+            self.status_var.set("正在继续上传 ...")
 
     def _on_done(self, summary: UploadSummary | None, error: str | None) -> None:
         self.uploading = False
+        self.paused = False
+        self.pause_flag.clear()
+        self._last_progress = None
         self._set_busy(False)
         if error is not None:
             self.status_var.set("上传失败")
@@ -1290,6 +1329,9 @@ class UploaderApp(tk.Tk):
         # 在主线程完成所有 Tk 变量与共享状态的快照，工作线程不访问 Tk
         items = [dict(it) for it in self.items]
         self.cancel_flag.clear()
+        self.pause_flag.clear()
+        self.paused = False
+        self._last_progress = None
         self.uploading = True
         self._set_busy(True)
         self.progress["value"] = 0
@@ -1315,6 +1357,7 @@ class UploaderApp(tk.Tk):
                 known_hosts_path=self.store.known_hosts_path,
                 rate_bps=rate,
                 cancel_event=self.cancel_flag,
+                pause_event=self.pause_flag,
                 log=log,
                 progress=progress,
             )
@@ -1328,6 +1371,8 @@ class UploaderApp(tk.Tk):
             return
         self.cancel_flag.set()
         self.cancel_btn.config(state=tk.DISABLED, text="正在取消...")
+        self.pause_btn.config(state=tk.DISABLED)
+        self.status_var.set("正在取消上传 ...")
         self._append_log("正在取消 ...")
 
     def _on_close(self) -> None:
