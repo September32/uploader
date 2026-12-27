@@ -30,7 +30,7 @@ jobs:
       - name: Run tests
         run: python -m pytest
 
-  build:
+  build-windows:
     needs: test
     runs-on: windows-latest
     steps:
@@ -61,10 +61,88 @@ jobs:
           name: ssh-uploader-windows
           path: dist/ssh-uploader.exe
 
+  build-macos:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+          - runner: macos-26-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install build dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Create macOS app icon
+        run: |
+          mkdir -p build/icon.iconset
+          sips -z 16 16 assets/icon.png --out build/icon.iconset/icon_16x16.png
+          sips -z 32 32 assets/icon.png --out build/icon.iconset/icon_16x16@2x.png
+          sips -z 32 32 assets/icon.png --out build/icon.iconset/icon_32x32.png
+          sips -z 64 64 assets/icon.png --out build/icon.iconset/icon_32x32@2x.png
+          sips -z 128 128 assets/icon.png --out build/icon.iconset/icon_128x128.png
+          sips -z 256 256 assets/icon.png --out build/icon.iconset/icon_128x128@2x.png
+          sips -z 256 256 assets/icon.png --out build/icon.iconset/icon_256x256.png
+          sips -z 512 512 assets/icon.png --out build/icon.iconset/icon_256x256@2x.png
+          sips -z 512 512 assets/icon.png --out build/icon.iconset/icon_512x512.png
+          sips -z 1024 1024 assets/icon.png --out build/icon.iconset/icon_512x512@2x.png
+          iconutil -c icns build/icon.iconset -o build/ssh-uploader.icns
+
+      - name: Build macOS app with PyInstaller
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed \
+            --name ssh-uploader \
+            --icon build/ssh-uploader.icns \
+            --add-data "assets/icon.png:assets" \
+            --collect-all paramiko \
+            uploader.py
+
+      - name: Create DMG installer
+        run: |
+          mkdir -p dist/dmg
+          cp -R dist/ssh-uploader.app dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create \
+            -volname "SSH Uploader" \
+            -srcfolder dist/dmg \
+            -ov \
+            -format UDZO \
+            "dist/ssh-uploader-macos-${{ matrix.arch }}.dmg"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-uploader-macos-${{ matrix.arch }}
+          path: dist/ssh-uploader-macos-${{ matrix.arch }}.dmg
+
+  release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/ssh-uploader.exe
+          files: |
+            release-assets/ssh-uploader.exe
+            release-assets/ssh-uploader-macos-arm64.dmg
+            release-assets/ssh-uploader-macos-x86_64.dmg
           draft: false
           prerelease: false

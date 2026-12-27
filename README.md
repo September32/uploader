@@ -1,6 +1,6 @@
 # SSH 上传工具
 
-基于 Python + Tkinter + Paramiko 的 Windows 桌面 SFTP 上传小工具：支持多服务器配置、密码/私钥登录、文件与文件夹上传、限速、进度与剩余时间显示、暂停/继续与取消上传。
+基于 Python + Tkinter + Paramiko 的 Windows/macOS 桌面 SFTP 上传小工具：支持多服务器配置、密码/私钥登录、文件与文件夹上传、限速、进度与剩余时间显示、暂停/继续与取消上传。文件拖放功能仅支持 Windows。
 
 ## 功能
 
@@ -51,7 +51,9 @@ python -m pytest
 
 ## 打包
 
-本地可直接运行根目录下的 `build.bat`：它会安装 `requirements.txt` 中的依赖，并执行与 GitHub Actions 相同的 PyInstaller 打包命令，产物为 `dist\ssh-uploader.exe`。
+Windows 本地可直接运行根目录下的 `build.bat`：它会安装 `requirements.txt` 中的依赖，并执行与 GitHub Actions 相同的 PyInstaller 打包命令，产物为 `dist\ssh-uploader.exe`。macOS 构建由 GitHub Actions 分别在 Apple Silicon 和 Intel runner 上完成，发布 `ssh-uploader-macos-arm64.dmg` 与 `ssh-uploader-macos-x86_64.dmg`。打开 DMG 后，将 app 拖到“应用程序”文件夹即可安装；Apple Silicon 原生运行 arm64 版本，Intel Mac 使用 x86_64 版本，Apple Silicon 也可通过 Rosetta 运行 x86_64 版本。
+
+macOS 版本目前未进行 Apple Developer ID 签名与公证。首次打开时若被 Gatekeeper 拦截，可在 Finder 中右键点击 app 并选择“打开”。
 
 手动打包命令如下：
 
@@ -63,7 +65,7 @@ pyinstaller --noconfirm --clean --onefile --windowed --name ssh-uploader `
 
 `--icon` 设置 exe 的文件图标，`--add-data` 把图标打进 exe，供主窗口及配置/密钥对话框的标题栏与任务栏使用（源码运行时直接读取 `assets/icon.ico`）。修改图标后可运行 `python assets/build_icon.py` 重新生成 `icon.ico` / `icon.png` / `icon.svg`（需额外安装 `PySide6` 与 `Pillow`）。
 
-GitHub Actions（`.github/workflows/release.yml`）会在推送 `v*` 标签时运行测试、构建 exe 并发布 Release。
+GitHub Actions（`.github/workflows/release.yml`）会在推送 `v*` 标签时运行测试、构建 Windows exe 及 macOS arm64/x86_64 DMG，并将所有产物发布到同一个 GitHub Release。
 
 ## 已知限制与安全提示
 
