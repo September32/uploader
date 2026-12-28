@@ -14,15 +14,19 @@ from ssh_uploader import core
 # 测试替身
 # ---------------------------------------------------------------------------
 class FakeAttrs:
-    def __init__(self, mode: int):
+    def __init__(self, mode: int, size: int = 0):
         self.st_mode = mode
+        self.st_size = size
 
 
 class FakeRemoteFile:
-    def __init__(self, sftp: "FakeSFTP", path: str):
+    def __init__(self, sftp: "FakeSFTP", path: str, mode: str = "wb"):
         self.sftp = sftp
         self.path = path
-        self.buf = bytearray()
+        self.buf = bytearray(
+            sftp.files.get(path, b"") if mode in ("r+", "rb") else b""
+        )
+        self.offset = 0
         self.closed = False
         self.pipelined = False
 
@@ -33,15 +37,43 @@ class FakeRemoteFile:
     def write(self, data: bytes) -> int:
         if self.sftp.fail_on_write == self.path:
             raise OSError(errno.EIO, "Input/output error", self.path)
-        self.buf.extend(data)
+        current = bytearray(self.sftp.files.get(self.path, b""))
+        end = self.offset + len(data)
+        if self.offset > len(current):
+            current.extend(b"\0" * (self.offset - len(current)))
+        if end > len(current):
+            current.extend(b"\0" * (end - len(current)))
+        current[self.offset:end] = data
+        self.sftp.files[self.path] = bytes(current)
+        self.buf = current
+        self.offset = end
         if self.sftp.on_write is not None:
             self.sftp.on_write(self.path, len(data))
         return len(data)
 
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            size = len(self.buf) - self.offset
+        data = bytes(self.buf[self.offset : self.offset + size])
+        self.offset += len(data)
+        return data
+
+    def seek(self, offset: int) -> None:
+        self.offset = offset
+
+    def truncate(self, size: int) -> None:
+        current = bytearray(self.sftp.files.get(self.path, bytes(self.buf)))
+        del current[size:]
+        if len(current) < size:
+            current.extend(b"\0" * (size - len(current)))
+        self.sftp.files[self.path] = bytes(current)
+        self.buf = current
+
+    def flush(self) -> None:
+        pass
+
     def close(self) -> None:
-        if not self.closed:
-            self.closed = True
-            self.sftp.files[self.path] = bytes(self.buf)
+        self.closed = True
 
     def __enter__(self) -> "FakeRemoteFile":
         return self
@@ -54,9 +86,15 @@ class FakeRemoteFile:
 class FakeSFTP:
     """内存版 SFTP：路径均规范化为绝对路径，初始包含 /、/home、家目录。"""
 
-    def __init__(self, home: str = "/home/user", support_posix_rename: bool = True):
+    def __init__(
+        self,
+        home: str = "/home/user",
+        support_posix_rename: bool = True,
+        supports_rplus: bool = False,
+    ):
         self.home = home
         self.support_posix_rename = support_posix_rename
+        self.supports_rplus = supports_rplus
         self.dirs = {"/", "/home", home}
         self.files: dict[str, bytes] = {}
         self.on_write = None
@@ -93,7 +131,7 @@ class FakeSFTP:
         if p in self.dirs:
             return FakeAttrs(stat.S_IFDIR | 0o755)
         if p in self.files:
-            return FakeAttrs(stat.S_IFREG | 0o644)
+            return FakeAttrs(stat.S_IFREG | 0o644, len(self.files[p]))
         raise FileNotFoundError(errno.ENOENT, "No such file", path)
 
     def mkdir(self, path: str) -> None:
@@ -108,16 +146,25 @@ class FakeSFTP:
 
     def open(self, path: str, mode: str = "rb") -> FakeRemoteFile:
         p = self._norm(path)
+        if mode == "rb":
+            if p not in self.files:
+                raise FileNotFoundError(errno.ENOENT, "No such file", path)
+            return FakeRemoteFile(self, p, mode)
         if mode == "r+":
             self.rplus_attempts += 1
-            raise OSError(errno.EACCES, "random write not supported", path)
-        assert mode == "wb"
+            if not self.supports_rplus:
+                raise OSError(errno.EACCES, "random write not supported", path)
+            if p not in self.files:
+                raise FileNotFoundError(errno.ENOENT, "No such file", path)
+        else:
+            assert mode == "wb"
+            self.files[p] = b""
         if self.fail_open_contains and self.fail_open_contains in p:
             raise OSError(errno.EACCES, "Permission denied", path)
         parent = p.rsplit("/", 1)[0] or "/"
         if parent not in self.dirs:
             raise FileNotFoundError(errno.ENOENT, "No such file", path)
-        return FakeRemoteFile(self, p)
+        return FakeRemoteFile(self, p, mode)
 
     def remove(self, path: str) -> None:
         p = self._norm(path)
@@ -413,7 +460,11 @@ def test_upload_success_nested_and_empty_dirs(tmp_path):
     assert sftp.mkdir_calls == 5
     assert any("上传 src/a.txt" in line for line in logs)
     # 写入开启管道化，避免每个 32KB 分片都等待一次 RTT 确认
-    assert sftp.pipelined_paths.get("/srv/app/src/a.txt.uploading") is True
+    assert any(
+        path.startswith("/srv/app/src/a.txt.") and path.endswith(core.PART_SUFFIX)
+        for path, pipelined in sftp.pipelined_paths.items()
+        if pipelined
+    )
 
 
 def test_upload_default_tmp_home_and_tilde_base(tmp_path):
@@ -509,6 +560,121 @@ def test_upload_renames_existing_remote_file(tmp_path, support_posix_rename):
     assert summary.renamed == [("a.txt", f"a.txt.{stamp}")]
     assert renamed_path + core.PART_SUFFIX not in sftp.files
     assert any("重命名" in line and f"a.txt.{stamp}" in line for line in logs)
+
+
+def test_upload_uses_timestamped_staging_then_restores_original_name_when_available(
+    tmp_path,
+):
+    f = make_file(tmp_path / "fresh.txt", b"payload")
+    plan = core.build_plan([{"path": str(f), "is_dir": False}])
+    sftp = FakeSFTP()
+    sftp.dirs.add("/home/user/data")
+    fixed = 1767225600.0
+    stamp = core.format_timestamp(fixed)
+    write_paths = []
+    sftp.on_write = lambda path, _size: write_paths.append(path)
+
+    summary = core.upload_with_sftp(
+        sftp, "data", plan, now=lambda: fixed, progress_interval=0
+    )
+
+    assert summary.ok and summary.renamed == []
+    assert sftp.files["/home/user/data/fresh.txt"] == b"payload"
+    assert f"/home/user/data/fresh.txt.{stamp}{core.PART_SUFFIX}" in write_paths
+    assert f"/home/user/data/fresh.txt.{stamp}" not in sftp.files
+
+
+def test_upload_keeps_timestamped_name_if_original_appears_during_upload(tmp_path):
+    f = make_file(tmp_path / "raced.txt", b"new payload")
+    plan = core.build_plan([{"path": str(f), "is_dir": False}])
+    sftp = FakeSFTP()
+    sftp.dirs.add("/home/user/data")
+    fixed = 1767225600.0
+    stamp = core.format_timestamp(fixed)
+    created = []
+
+    def create_competing_target(path: str, _size: int) -> None:
+        if not created and path.endswith(core.PART_SUFFIX):
+            sftp.files["/home/user/data/raced.txt"] = b"other upload"
+            created.append(True)
+
+    sftp.on_write = create_competing_target
+    summary = core.upload_with_sftp(
+        sftp, "data", plan, now=lambda: fixed, progress_interval=0
+    )
+
+    timestamped = f"/home/user/data/raced.txt.{stamp}"
+    assert summary.ok and summary.renamed == [("raced.txt", f"raced.txt.{stamp}")]
+    assert sftp.files["/home/user/data/raced.txt"] == b"other upload"
+    assert sftp.files[timestamped] == b"new payload"
+    assert timestamped + core.PART_SUFFIX not in sftp.files
+
+
+def test_resume_finishes_checkpointed_commit_without_duplicate_upload(tmp_path):
+    payload = b"already committed"
+    source = make_file(tmp_path / "committing.txt", payload)
+    plan = core.build_plan([{"path": str(source), "is_dir": False}])
+    sftp = FakeSFTP()
+    remote_path = "/data/committing.txt"
+    sftp.files[remote_path] = payload
+    checkpoint_path = str(tmp_path / "committing-resume.json")
+    checkpoint = {
+        "version": 1,
+        "job_key": "commit-recovery",
+        "files": {
+            "0": {
+                "status": "committing",
+                "remote_path": "/data/committing.txt.20261225143005",
+                "final_path": remote_path,
+                "offset": len(payload),
+                "sha256": core._sha256_local_file(str(source)),
+            }
+        },
+    }
+
+    summary = core.upload_with_sftp(
+        sftp,
+        "/data",
+        plan,
+        checkpoint=checkpoint,
+        checkpoint_path=checkpoint_path,
+    )
+
+    assert summary.ok and summary.uploaded == 1
+    assert summary.renamed == []
+    assert sftp.files == {remote_path: payload}
+    assert not (tmp_path / "committing-resume.json").exists()
+
+
+def test_resume_does_not_accept_same_size_competing_commit_target(tmp_path):
+    payload = b"our content"
+    competing_content = b"other text!"
+    assert len(competing_content) == len(payload)
+    source = make_file(tmp_path / "commit-race.txt", payload)
+    plan = core.build_plan([{"path": str(source), "is_dir": False}])
+    sftp = FakeSFTP()
+    final_path = "/data/commit-race.txt"
+    sftp.files[final_path] = competing_content
+    staging_path = "/data/commit-race.txt.20261225143005"
+    checkpoint = {
+        "version": 1,
+        "job_key": "commit-race",
+        "files": {
+            "0": {
+                "status": "committing",
+                "remote_path": staging_path,
+                "final_path": final_path,
+                "offset": len(payload),
+                "sha256": core._sha256_local_file(str(source)),
+            }
+        },
+    }
+
+    summary = core.upload_with_sftp(sftp, "/data", plan, checkpoint=checkpoint)
+
+    assert summary.ok and summary.uploaded == 1
+    assert sftp.files[final_path] == competing_content
+    assert sftp.files[staging_path] == payload
 
 
 def test_upload_existing_files_in_nested_folder_are_renamed_individually(tmp_path):
@@ -781,6 +947,9 @@ def test_pause_and_resume_upload_preserves_progress_and_excludes_pause_time(tmp_
     plan = core.build_plan([{"path": str(f), "is_dir": False}])
     sftp = FakeSFTP()
     pause = threading.Event()
+    pause_ack = threading.Event()
+    checkpoint_path = str(tmp_path / "pause-checkpoint.json")
+    checkpoint = {"version": 1, "job_key": "pause-checkpoint", "files": {}}
     reached = threading.Event()
     writes = [0]
     triggered = [False]
@@ -805,9 +974,12 @@ def test_pause_and_resume_upload_preserves_progress_and_excludes_pause_time(tmp_
                 "data",
                 plan,
                 pause_event=pause,
+                pause_ack_event=pause_ack,
                 progress=progresses.append,
                 chunk_size=4,
                 progress_interval=0,
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
             )
         except BaseException as exc:  # pragma: no cover - 失败时输出
             result["error"] = exc
@@ -816,9 +988,12 @@ def test_pause_and_resume_upload_preserves_progress_and_excludes_pause_time(tmp_
     thread = threading.Thread(target=run)
     thread.start()
     assert reached.wait(2)
+    assert pause_ack.wait(2)
     time.sleep(0.3)
     assert thread.is_alive()
     assert writes[0] == 8
+    saved = core._read_checkpoint(checkpoint_path, "pause-checkpoint")
+    assert saved["files"]["0"]["offset"] == 8
     assert "/home/user/data/p.bin" not in sftp.files
     pause.clear()
     thread.join(5)
@@ -878,6 +1053,317 @@ def test_cancel_while_paused_cleans_temp_and_preserves_target(tmp_path):
     assert not thread.is_alive() and time.monotonic() - t0 < 1.0
     assert len(errors) == 1 and isinstance(errors[0], core.UploadCancelled)
     assert sftp.files == {"/home/user/out/p.bin": b"old"}
+
+
+def test_upload_resumes_from_durable_checkpoint_and_skips_completed_files(tmp_path, monkeypatch):
+    first = make_file(tmp_path / "first.bin", b"first")
+    second_data = b"0123456789abcdef"
+    second = make_file(tmp_path / "second.bin", second_data)
+    plan = core.build_plan(
+        [
+            {"path": str(first), "is_dir": False},
+            {"path": str(second), "is_dir": False},
+        ]
+    )
+    sftp = FakeSFTP(supports_rplus=True)
+    checkpoint_path = str(tmp_path / "resume.json")
+    checkpoint = {"version": 1, "job_key": "test", "files": {}}
+    monkeypatch.setattr(core, "CHECKPOINT_INTERVAL", 4)
+    writes: dict[str, int] = {}
+
+    def interrupt_after_checkpoint(path: str, size: int) -> None:
+        writes[path] = writes.get(path, 0) + size
+        if "second.bin." in path and path.endswith(core.PART_SUFFIX) and writes[path] >= 12:
+            raise KeyboardInterrupt()
+
+    sftp.on_write = interrupt_after_checkpoint
+    with pytest.raises(KeyboardInterrupt):
+        core.upload_with_sftp(
+            sftp,
+            "/data",
+            plan,
+            chunk_size=4,
+            checkpoint=checkpoint,
+            checkpoint_path=checkpoint_path,
+        )
+
+    saved = core._read_checkpoint(checkpoint_path, "test")
+    assert saved["files"]["0"]["status"] == "done"
+    assert saved["files"]["1"]["offset"] == 8
+    second_tmp = next(
+        path
+        for path in sftp.files
+        if path.startswith("/data/second.bin.") and path.endswith(core.PART_SUFFIX)
+    )
+    assert sftp.files[second_tmp] == second_data[:12]
+
+    sftp.on_write = None
+    summary = core.upload_with_sftp(
+        sftp,
+        "/data",
+        plan,
+        chunk_size=4,
+        checkpoint=saved,
+        checkpoint_path=checkpoint_path,
+    )
+    assert summary.ok and summary.uploaded == 2
+    assert sftp.files["/data/first.bin"] == b"first"
+    assert sftp.files["/data/second.bin"] == second_data
+    assert sum(
+        size
+        for path, size in writes.items()
+        if path.startswith("/data/first.bin.") and path.endswith(core.PART_SUFFIX)
+    ) == len(b"first")
+    assert not any(
+        path.startswith("/data/second.bin.") and path.endswith(core.PART_SUFFIX)
+        for path in sftp.files
+    )
+    assert not (tmp_path / "resume.json").exists()
+
+
+@pytest.mark.parametrize("remote_data", [None, b"x"])
+def test_resume_reuploads_done_file_when_remote_final_is_missing_or_truncated(
+    tmp_path, remote_data
+):
+    payload = b"complete payload"
+    source = make_file(tmp_path / "done-file.bin", payload)
+    plan = core.build_plan([{"path": str(source), "is_dir": False}])
+    remote_path = "/data/done-file.bin"
+    sftp = FakeSFTP()
+    if remote_data is not None:
+        sftp.files[remote_path] = remote_data
+    checkpoint = {
+        "version": 1,
+        "job_key": "done-file",
+        "files": {
+            "0": {
+                "status": "done",
+                "remote_path": remote_path,
+                "offset": len(payload),
+            }
+        },
+    }
+    checkpoint_path = str(tmp_path / "done-file-resume.json")
+
+    summary = core.upload_with_sftp(
+        sftp,
+        "/data",
+        plan,
+        checkpoint=checkpoint,
+        checkpoint_path=checkpoint_path,
+    )
+
+    assert summary.ok and summary.uploaded == 1
+    if remote_data is None:
+        assert sftp.files[remote_path] == payload
+    else:
+        assert sftp.files[remote_path] == remote_data
+        timestamped = next(
+            path
+            for path, data in sftp.files.items()
+            if path.startswith(remote_path + ".") and data == payload
+        )
+        assert sftp.files[timestamped] == payload
+    assert not (tmp_path / "done-file-resume.json").exists()
+
+
+def test_resume_reuploads_done_file_when_same_size_remote_content_changed(tmp_path):
+    payload = b"expected bytes"
+    competing_content = b"other content!"
+    assert len(competing_content) == len(payload)
+    source = make_file(tmp_path / "changed-done.bin", payload)
+    plan = core.build_plan([{"path": str(source), "is_dir": False}])
+    remote_path = "/data/changed-done.bin"
+    sftp = FakeSFTP()
+    sftp.files[remote_path] = competing_content
+    checkpoint = {
+        "version": 1,
+        "job_key": "changed-done",
+        "files": {
+            "0": {
+                "status": "done",
+                "remote_path": remote_path,
+                "offset": len(payload),
+                "sha256": core._sha256_local_file(str(source)),
+            }
+        },
+    }
+
+    summary = core.upload_with_sftp(sftp, "/data", plan, checkpoint=checkpoint)
+
+    assert summary.ok and summary.uploaded == 1
+    assert sftp.files[remote_path] == competing_content
+    assert any(
+        name.startswith(remote_path + ".")
+        and data == payload
+        for name, data in sftp.files.items()
+    )
+
+
+def test_sequential_resume_restarts_when_server_rejects_rplus(tmp_path):
+    payload = b"resume with a write-only SFTP server"
+    source = make_file(tmp_path / "rplus-fallback.bin", payload)
+    plan = core.build_plan([{"path": str(source), "is_dir": False}])
+    sftp = FakeSFTP(supports_rplus=False)
+    remote_path = "/data/rplus-fallback.bin"
+    sftp.files[remote_path + ".uploading"] = payload[:8]
+    checkpoint = {
+        "version": 1,
+        "job_key": "rplus-fallback",
+        "files": {
+            "0": {
+                "status": "active",
+                "remote_path": remote_path,
+                "offset": 8,
+            }
+        },
+    }
+
+    summary = core.upload_with_sftp(
+        sftp,
+        "/data",
+        plan,
+        checkpoint=checkpoint,
+        checkpoint_path=str(tmp_path / "rplus-fallback.json"),
+        chunk_size=4,
+    )
+
+    assert summary.ok and summary.uploaded == 1
+    assert sftp.rplus_attempts == 1
+    assert sftp.files[remote_path] == payload
+    assert remote_path + ".uploading" not in sftp.files
+
+
+def test_resume_progress_callback_starts_at_saved_offset(tmp_path):
+    payload = b"0123456789"
+    source = make_file(tmp_path / "progress-resume.bin", payload)
+    plan = core.build_plan([{"path": str(source), "is_dir": False}])
+    sftp = FakeSFTP(supports_rplus=True)
+    remote_path = "/data/progress-resume.bin"
+    sftp.files[remote_path + ".uploading"] = payload[:4]
+    checkpoint = {
+        "version": 1,
+        "job_key": "progress-resume",
+        "files": {
+            "0": {
+                "status": "active",
+                "remote_path": remote_path,
+                "offset": 4,
+            }
+        },
+    }
+    progresses = []
+
+    summary = core.upload_with_sftp(
+        sftp,
+        "/data",
+        plan,
+        checkpoint=checkpoint,
+        checkpoint_path=str(tmp_path / "progress-resume.json"),
+        progress=progresses.append,
+        progress_interval=0,
+        chunk_size=2,
+    )
+
+    assert summary.ok
+    assert progresses
+    assert progresses[0].done_bytes == 4
+    assert progresses[0].file_done == 4
+
+
+def test_parallel_upload_resumes_only_incomplete_blocks(tmp_path):
+    payload = b"abcdefgh"
+    source = make_file(tmp_path / "parallel-resume.bin", payload)
+    plan = core.build_plan([{"path": str(source), "is_dir": False}])
+    sftp = FakeSFTP(supports_rplus=True)
+    tmp_remote = "/data/parallel-resume.bin.uploading"
+    sftp.files[tmp_remote] = payload[:4]
+    checkpoint_path = str(tmp_path / "parallel-resume.json")
+    checkpoint = {
+        "version": 1,
+        "job_key": "parallel-test",
+        "files": {
+            "0": {
+                "status": "active",
+                "remote_path": "/data/parallel-resume.bin",
+                "offset": 0,
+                "block_size": 4,
+                "completed_blocks": [0],
+            }
+        },
+    }
+    written = [0]
+    progresses = []
+    sftp.on_write = lambda _path, size: written.__setitem__(0, written[0] + size)
+
+    summary = core.upload_with_sftp(
+        sftp,
+        "/data",
+        plan,
+        chunk_size=4,
+        parallel_min_size=1,
+        parallel_block_size=4,
+        parallel_connections=2,
+        open_extra_sftp=lambda: sftp,
+        checkpoint=checkpoint,
+        checkpoint_path=checkpoint_path,
+        progress=progresses.append,
+        progress_interval=0,
+    )
+
+    assert summary.ok and summary.uploaded == 1
+    assert progresses and progresses[0].done_bytes == 4
+    assert progresses[0].file_done == 4
+    assert sftp.files["/data/parallel-resume.bin"] == payload
+    assert written[0] == len(payload) - 4
+    assert not (tmp_path / "parallel-resume.json").exists()
+
+
+def test_parallel_upload_resumes_from_saved_partial_block_offsets(tmp_path):
+    payload = b"abcdefghij"
+    source = make_file(tmp_path / "parallel-partial-resume.bin", payload)
+    plan = core.build_plan([{"path": str(source), "is_dir": False}])
+    sftp = FakeSFTP(supports_rplus=True)
+    tmp_remote = "/data/parallel-partial-resume.bin.uploading"
+    sftp.files[tmp_remote] = payload[:5]
+    checkpoint = {
+        "version": 1,
+        "job_key": "parallel-partial-test",
+        "files": {
+            "0": {
+                "status": "active",
+                "remote_path": "/data/parallel-partial-resume.bin",
+                "offset": 0,
+                "block_size": 4,
+                "completed_blocks": [],
+                "block_offsets": {"0": 2, "1": 1},
+            }
+        },
+    }
+    written = [0]
+    progresses = []
+    sftp.on_write = lambda _path, size: written.__setitem__(0, written[0] + size)
+
+    summary = core.upload_with_sftp(
+        sftp,
+        "/data",
+        plan,
+        chunk_size=1,
+        parallel_min_size=1,
+        parallel_block_size=4,
+        parallel_connections=2,
+        open_extra_sftp=lambda: sftp,
+        checkpoint=checkpoint,
+        checkpoint_path=str(tmp_path / "parallel-partial-resume.json"),
+        progress=progresses.append,
+        progress_interval=0,
+    )
+
+    assert summary.ok and summary.uploaded == 1
+    assert progresses and progresses[0].done_bytes == 3
+    assert progresses[0].file_done == 3
+    assert written[0] == len(payload) - 3
+    assert sftp.files["/data/parallel-partial-resume.bin"] == payload
 
 
 # ---------------------------------------------------------------------------

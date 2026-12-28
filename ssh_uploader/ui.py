@@ -23,6 +23,7 @@ from .core import (
     fmt_duration,
     fmt_size,
     format_ssh_error,
+    load_resume_records,
     test_connection,
     upload_files,
 )
@@ -44,6 +45,106 @@ def center_window(win: tk.Misc, width: int, height: int, parent: tk.Misc | None 
     x = max(0, min(x, max(0, sw - width)))
     y = max(0, min(y, max(0, sh - height)))
     win.geometry(f"{width}x{height}+{x}+{y}")
+
+
+def ask_centered_confirmation(parent: tk.Misc, title: str, message: str) -> bool:
+    """显示原生确认框；Windows 上通过 CBT hook 将其居中到父窗口。"""
+    parent.update_idletasks()
+    if os.name != "nt":
+        return messagebox.askyesno(title, message, parent=parent)
+
+    import ctypes
+    from ctypes import wintypes
+
+    class RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", wintypes.LONG),
+            ("top", wintypes.LONG),
+            ("right", wintypes.LONG),
+            ("bottom", wintypes.LONG),
+        ]
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    lresult = ctypes.c_ssize_t
+    hook_proc_type = ctypes.WINFUNCTYPE(
+        lresult, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+    )
+    hook_ref: dict[str, Any] = {"handle": None}
+
+    user32.SetWindowsHookExW.argtypes = [
+        ctypes.c_int,
+        hook_proc_type,
+        wintypes.HINSTANCE,
+        wintypes.DWORD,
+    ]
+    user32.SetWindowsHookExW.restype = wintypes.HANDLE
+    user32.CallNextHookEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.CallNextHookEx.restype = lresult
+    user32.UnhookWindowsHookEx.argtypes = [wintypes.HANDLE]
+    user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.GetClassNameW.argtypes = [
+        wintypes.HWND,
+        wintypes.LPWSTR,
+        ctypes.c_int,
+    ]
+    user32.GetClassNameW.restype = ctypes.c_int
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+    def center_message_box(code, hwnd_value, _lparam):
+        try:
+            if code == 5:  # HCBT_ACTIVATE
+                hwnd = wintypes.HWND(hwnd_value)
+                class_name = ctypes.create_unicode_buffer(64)
+                if user32.GetClassNameW(hwnd, class_name, len(class_name)) and class_name.value == "#32770":
+                    owner = user32.GetWindow(hwnd, 4)  # GW_OWNER
+                    owner_rect, dialog_rect = RECT(), RECT()
+                    if (
+                        owner
+                        and user32.GetWindowRect(owner, ctypes.byref(owner_rect))
+                        and user32.GetWindowRect(hwnd, ctypes.byref(dialog_rect))
+                    ):
+                        width = dialog_rect.right - dialog_rect.left
+                        height = dialog_rect.bottom - dialog_rect.top
+                        x = owner_rect.left + (owner_rect.right - owner_rect.left - width) // 2
+                        y = owner_rect.top + (owner_rect.bottom - owner_rect.top - height) // 2
+                        user32.SetWindowPos(hwnd, None, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010)
+        except Exception:
+            pass
+        return user32.CallNextHookEx(
+            hook_ref["handle"], code, hwnd_value, _lparam
+        )
+
+    callback = hook_proc_type(center_message_box)
+    hook = user32.SetWindowsHookExW(
+        5, callback, None, kernel32.GetCurrentThreadId()  # WH_CBT, current UI thread
+    )
+    hook_ref["handle"] = hook
+    if not hook:
+        return messagebox.askyesno(title, message, parent=parent)
+    try:
+        return messagebox.askyesno(title, message, parent=parent)
+    finally:
+        user32.UnhookWindowsHookEx(hook)
 
 
 def _shorten(text: str, limit: int) -> str:
@@ -900,9 +1001,14 @@ class UploaderApp(tk.Tk):
         self.msg_q: queue.Queue = queue.Queue()
         self.cancel_flag = threading.Event()
         self.pause_flag = threading.Event()
+        self.pause_ack_event = threading.Event()
         self.uploading = False
         self.paused = False
+        self._resume_pending = False
+        self._close_waiting_for_pause = False
         self._last_progress: ProgressInfo | None = None
+        self._resume_record_path: str | None = None
+        self._resume_target_identity: dict[str, str] | None = None
 
         self.target_var = tk.StringVar()
         self.speed_var = tk.StringVar(value="1024")
@@ -912,6 +1018,7 @@ class UploaderApp(tk.Tk):
         self._build_ui()
         self._drop_target = register_file_drop(self, self._on_drop_paths)
         self._refresh_targets()
+        self._restore_resume_task()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll_queue)
 
@@ -1017,16 +1124,28 @@ class UploaderApp(tk.Tk):
         self.log_text.config(yscrollcommand=log_sb.set)
 
     def _set_busy(self, busy: bool) -> None:
+        can_repair_resume = (
+            busy
+            and self._resume_pending
+            and not self._resume_target_matches()
+        )
         self.upload_btn.config(state=tk.DISABLED if busy else tk.NORMAL)
         self.pause_btn.config(state=tk.NORMAL if busy else tk.DISABLED, text="暂停上传")
         self.cancel_btn.config(state=tk.NORMAL if busy else tk.DISABLED, text="取消上传")
         for btn in self.file_buttons:
             btn.config(state=tk.DISABLED if busy else tk.NORMAL)
-        self.target_combo.config(state=tk.DISABLED if busy else "readonly")
-        self.config_btn.config(state=tk.DISABLED if busy else tk.NORMAL)
+        self.target_combo.config(
+            state="readonly" if can_repair_resume or not busy else tk.DISABLED
+        )
+        self.config_btn.config(
+            state=tk.NORMAL if can_repair_resume or not busy else tk.DISABLED
+        )
         self.test_btn.config(state=tk.DISABLED if busy else tk.NORMAL)
         self.speed_entry.config(state=tk.DISABLED if busy else tk.NORMAL)
         self.speed_unit.config(state=tk.DISABLED if busy else "readonly")
+        if busy and self._resume_pending:
+            self.upload_btn.config(state=tk.DISABLED)
+            self.pause_btn.config(state=tk.NORMAL, text="继续上传")
 
     # ---------- 日志与队列 ----------
     def _append_log(self, text: str) -> None:
@@ -1087,10 +1206,14 @@ class UploaderApp(tk.Tk):
         self.status_var.set(self._progress_text(p))
 
     def _toggle_pause(self) -> None:
+        if self._resume_pending:
+            self._start_upload()
+            return
         if not self.uploading:
             return
         if not self.paused:
             self.paused = True
+            self.pause_ack_event.clear()
             self.pause_flag.set()
             self.pause_btn.config(text="继续上传")
             self._append_log("已暂停上传")
@@ -1100,6 +1223,7 @@ class UploaderApp(tk.Tk):
                 self.status_var.set("已暂停上传，等待继续")
         else:
             self.paused = False
+            self.pause_ack_event.clear()
             self.pause_flag.clear()
             self.pause_btn.config(text="暂停上传")
             self._append_log("继续上传")
@@ -1108,9 +1232,13 @@ class UploaderApp(tk.Tk):
     def _on_done(self, summary: UploadSummary | None, error: str | None) -> None:
         self.uploading = False
         self.paused = False
+        self._resume_pending = False
         self.pause_flag.clear()
         self._last_progress = None
         self._set_busy(False)
+        if self._resume_record_path and not os.path.isfile(self._resume_record_path):
+            self._resume_record_path = None
+            self._resume_target_identity = None
         if error is not None:
             self.status_var.set("上传失败")
             self._append_log(f"上传失败：{error}")
@@ -1174,12 +1302,219 @@ class UploaderApp(tk.Tk):
             self.cfg["current"] = ""
             self.target_var.set("(无配置，请点击 管理配置...)")
 
+    def _restore_resume_task(self) -> None:
+        records = load_resume_records(os.path.join(self.store.app_dir, "upload-resume"))
+        if not records:
+            return
+        record = records[0]
+        task = record["checkpoint"].get("task", {})
+        restored_items = [
+            {"path": str(item["path"]), "is_dir": bool(item.get("is_dir"))}
+            for item in task.get("items", [])
+            if isinstance(item, dict) and item.get("path")
+        ]
+        if not restored_items:
+            self._append_log("发现续传记录，但其中没有可恢复的本地文件列表")
+            return
+
+        self.items = restored_items
+        self._refresh_list()
+        self._resume_record_path = record["path"]
+
+        saved_target = task.get("target") if isinstance(task.get("target"), dict) else {}
+        saved_host = str(saved_target.get("host") or "").strip().lower()
+        saved_port = str(saved_target.get("port") or "22").strip()
+        saved_user = str(saved_target.get("user") or "").strip()
+        saved_remote = str(saved_target.get("remote") or "").strip().replace("\\", "/")
+        self._resume_target_identity = {
+            "host": saved_host,
+            "port": saved_port,
+            "user": saved_user,
+            "remote": saved_remote,
+        }
+        matches = [
+            item
+            for item in self.cfg["profiles"]
+            if str(item.get("host") or "").strip().lower() == saved_host
+            and str(item.get("port") or "22").strip() == saved_port
+            and str(item.get("user") or "").strip() == saved_user
+            and str(item.get("remote") or "").strip().replace("\\", "/") == saved_remote
+        ]
+        saved_name = str(saved_target.get("name") or "")
+        profile = next((item for item in matches if item.get("name") == saved_name), None)
+        if profile is None and len(matches) == 1:
+            profile = matches[0]
+        if profile is not None:
+            self.target_var.set(profile["name"])
+            self.cfg["current"] = profile["name"]
+            self._save_config()
+            target_note = f"目标 [{profile['name']}]"
+        else:
+            target_note = "未找到匹配的目标配置，请选择或恢复原目标配置后再开始"
+            self._append_log(
+                f"续传记录的目标为 {saved_user}@{saved_host}:{saved_port}，"
+                "当前配置中没有匹配项"
+            )
+        if profile is not None:
+            self.status_var.set("已恢复上次上传任务，已暂停")
+        else:
+            self.status_var.set("续传任务已暂停，请恢复原目标配置后继续")
+        self._append_log(
+            f"已恢复上次上传列表（{len(restored_items)} 项，{target_note}）；"
+            "已上传文件和分块进度将从检查点继续"
+        )
+        states = record["checkpoint"].get("files", {}).values()
+        completed_count = sum(
+            1 for entry in states if isinstance(entry, dict) and entry.get("status") == "done"
+        )
+        active_entries = [
+            entry for entry in record["checkpoint"].get("files", {}).values()
+            if isinstance(entry, dict)
+            and entry.get("status") in ("active", "committing")
+        ]
+        block_count = sum(
+            len(entry.get("completed_blocks", []))
+            for entry in active_entries
+            if isinstance(entry.get("completed_blocks"), list)
+        )
+        partial_block_bytes = sum(
+            max(0, int(offset))
+            for entry in active_entries
+            if isinstance(entry.get("block_offsets"), dict)
+            for offset in entry["block_offsets"].values()
+            if isinstance(offset, int)
+        )
+        def checkpoint_offset(entry: dict[str, Any]) -> int:
+            try:
+                return max(0, int(entry.get("offset") or 0))
+            except (TypeError, ValueError):
+                return 0
+
+        sequential_bytes = sum(
+            checkpoint_offset(entry)
+            for entry in active_entries
+            if not entry.get("completed_blocks")
+        )
+        self._append_log(
+            f"续传检查点：已完成 {completed_count} 个文件，"
+            f"当前任务已保存 {block_count} 个并行块、"
+            f"{fmt_size(partial_block_bytes)} 并行块内数据、"
+            f"{fmt_size(sequential_bytes)} 顺序数据"
+        )
+        if len(records) > 1:
+            self._append_log(f"另有 {len(records) - 1} 条续传记录，当前自动恢复最近的一条")
+
+        self.uploading = True
+        self.paused = True
+        self._resume_pending = True
+        self._set_busy(True)
+        self.pause_btn.config(text="继续上传")
+        self._restore_checkpoint_progress(record["checkpoint"])
+
+    def _restore_checkpoint_progress(self, checkpoint: dict[str, Any]) -> None:
+        """按最近持久化的文件/分块检查点恢复界面进度。"""
+        try:
+            plan = build_plan(self.items)
+        except Exception as exc:
+            self._append_log(f"无法计算续传进度：{format_ssh_error(exc)}")
+            return
+
+        entries = checkpoint.get("files", {})
+        done = 0
+        current_file = ""
+        file_done = 0
+        file_size = 0
+        file_index = 0
+
+        def checkpoint_offset(entry: dict[str, Any]) -> int:
+            try:
+                return max(0, int(entry.get("offset") or 0))
+            except (TypeError, ValueError):
+                return 0
+
+        for index, item in enumerate(plan.files):
+            entry = entries.get(str(index), {})
+            size = max(0, int(item.size))
+            if isinstance(entry, dict) and entry.get("status") == "done":
+                saved = size
+            elif isinstance(entry, dict) and isinstance(entry.get("completed_blocks"), list):
+                block_size = entry.get("block_size")
+                if isinstance(block_size, int) and block_size > 0:
+                    block_count = (size + block_size - 1) // block_size
+                    blocks = {
+                        block
+                        for block in entry["completed_blocks"]
+                        if isinstance(block, int) and 0 <= block < block_count
+                    }
+                    saved = sum(
+                        min(block_size, size - block * block_size) for block in blocks
+                    )
+                    partial_offsets = entry.get("block_offsets", {})
+                    if isinstance(partial_offsets, dict):
+                        saved += sum(
+                            min(
+                                max(0, int(offset)),
+                                min(block_size, size - int(block) * block_size),
+                            )
+                            for block, offset in partial_offsets.items()
+                            if str(block).isdigit()
+                            and 0 <= int(block) < block_count
+                            and int(block) not in blocks
+                        )
+                else:
+                    saved = max(0, min(size, checkpoint_offset(entry)))
+            elif isinstance(entry, dict):
+                saved = max(0, min(size, checkpoint_offset(entry)))
+            else:
+                saved = 0
+            done += saved
+            if not current_file and saved < size:
+                current_file = item.remote_rel
+                file_done = saved
+                file_size = size
+                file_index = index + 1
+
+        if not current_file and plan.files:
+            last = plan.files[-1]
+            current_file = last.remote_rel
+            file_done = last.size
+            file_size = last.size
+            file_index = len(plan.files)
+        info = ProgressInfo(
+            done_bytes=done,
+            total_bytes=plan.total_bytes,
+            current_file=current_file,
+            file_done=file_done,
+            file_size=file_size,
+            file_index=file_index,
+            file_count=len(plan.files),
+        )
+        self._last_progress = info
+        self.progress["value"] = info.fraction * 100.0
+        self.status_var.set(self._progress_text(info, paused=True))
+
+    def _resume_target_matches(self, profile: dict[str, Any] | None = None) -> bool:
+        if not self._resume_target_identity:
+            return True
+        profile = profile or self._get_active_profile()
+        if profile is None:
+            return False
+        selected_identity = {
+            "host": str(profile.get("host") or "").strip().lower(),
+            "port": str(profile.get("port") or "22").strip(),
+            "user": str(profile.get("user") or "").strip(),
+            "remote": str(profile.get("remote") or "").strip().replace("\\", "/"),
+        }
+        return selected_identity == self._resume_target_identity
+
     def _on_target_change(self) -> None:
         name = self.target_var.get().strip()
         if name in [p["name"] for p in self.cfg["profiles"]]:
             self.cfg["current"] = name
             self._save_config()
             self._append_log(f"已切换目标：[{name}]")
+            if self._resume_pending:
+                self._set_busy(True)
 
     def _get_active_profile(self) -> dict[str, Any] | None:
         name = self.target_var.get().strip()
@@ -1189,13 +1524,17 @@ class UploaderApp(tk.Tk):
         return None
 
     def _open_config_dialog(self) -> None:
-        if self.uploading:
+        if self.uploading and not (
+            self._resume_pending and not self._resume_target_matches()
+        ):
             messagebox.showinfo("提示", "正在上传，请等待完成后再修改配置", parent=self)
             return
         dlg = ConfigDialog(self, self.store, self.cfg, self.msg_q)
         dlg.grab_set()
         self.wait_window(dlg)
         self._refresh_targets()
+        if self._resume_pending:
+            self._set_busy(True)
 
     # ---------- 测试连接 ----------
     def _test_active(self) -> None:
@@ -1305,7 +1644,7 @@ class UploaderApp(tk.Tk):
         return value * (1024 * 1024 if unit == "MB/s" else 1024), None
 
     def _start_upload(self) -> None:
-        if self.uploading:
+        if self.uploading and not self._resume_pending:
             return
         if not self.items:
             messagebox.showwarning("提示", "请先添加要上传的文件或文件夹", parent=self)
@@ -1317,6 +1656,25 @@ class UploaderApp(tk.Tk):
             )
             return
         prof = dict(prof)
+        if (
+            self._resume_record_path
+            and os.path.isfile(self._resume_record_path)
+            and self._resume_target_identity
+        ):
+            selected_identity = {
+                "host": str(prof.get("host") or "").strip().lower(),
+                "port": str(prof.get("port") or "22").strip(),
+                "user": str(prof.get("user") or "").strip(),
+                "remote": str(prof.get("remote") or "").strip().replace("\\", "/"),
+            }
+            if selected_identity != self._resume_target_identity:
+                messagebox.showwarning(
+                    "续传目标不匹配",
+                    "当前恢复记录属于另一台目标机器或远程目录。请选择原目标配置；"
+                    "如果要改传到其他目标，请先取消当前续传任务。",
+                    parent=self,
+                )
+                return
         if not prof.get("host") or not prof.get("user"):
             messagebox.showwarning("提示", "目标配置不完整，请在 管理配置... 中补全主机和用户名", parent=self)
             return
@@ -1327,15 +1685,20 @@ class UploaderApp(tk.Tk):
         assert rate is not None
 
         # 在主线程完成所有 Tk 变量与共享状态的快照，工作线程不访问 Tk
+        is_resume = self._resume_pending
         items = [dict(it) for it in self.items]
         self.cancel_flag.clear()
         self.pause_flag.clear()
+        self.pause_ack_event.clear()
         self.paused = False
-        self._last_progress = None
+        self._resume_pending = False
+        if not is_resume:
+            self._last_progress = None
         self.uploading = True
         self._set_busy(True)
-        self.progress["value"] = 0
-        self.status_var.set("正在准备 ...")
+        if not is_resume:
+            self.progress["value"] = 0
+        self.status_var.set("正在继续上传 ..." if is_resume else "正在准备 ...")
         threading.Thread(
             target=self._upload_thread, args=(prof, items, rate), daemon=True, name="upload"
         ).start()
@@ -1358,8 +1721,26 @@ class UploaderApp(tk.Tk):
                 rate_bps=rate,
                 cancel_event=self.cancel_flag,
                 pause_event=self.pause_flag,
+                pause_ack_event=self.pause_ack_event,
                 log=log,
                 progress=progress,
+                checkpoint_dir=os.path.join(self.store.app_dir, "upload-resume"),
+                resume_metadata={
+                    "target": {
+                        "name": str(prof.get("name") or ""),
+                        "host": str(prof.get("host") or ""),
+                        "port": str(prof.get("port") or "22"),
+                        "user": str(prof.get("user") or ""),
+                        "remote": str(prof.get("remote") or ""),
+                    },
+                    "items": [
+                        {
+                            "path": os.path.abspath(str(item["path"])),
+                            "is_dir": bool(item["is_dir"]),
+                        }
+                        for item in items
+                    ],
+                },
             )
         except Exception as exc:
             q.put(("done", None, format_ssh_error(exc)))
@@ -1369,6 +1750,32 @@ class UploaderApp(tk.Tk):
     def _cancel_upload(self) -> None:
         if not self.uploading:
             return
+        if self._resume_pending:
+            if not messagebox.askyesno(
+                "取消续传",
+                "确定取消这条续传任务吗？\n本地检查点将删除，服务器上的临时文件可能需要手动清理。",
+                parent=self,
+            ):
+                return
+            if self._resume_record_path:
+                try:
+                    os.remove(self._resume_record_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    messagebox.showerror("取消失败", f"无法删除续传检查点：{exc}", parent=self)
+                    return
+            self._resume_record_path = None
+            self._resume_target_identity = None
+            self.uploading = False
+            self.paused = False
+            self._resume_pending = False
+            self.pause_flag.clear()
+            self.cancel_flag.clear()
+            self._set_busy(False)
+            self.status_var.set("已取消续传任务")
+            self._append_log("已取消续传任务并删除本地检查点；服务器临时文件可能仍然保留")
+            return
         self.cancel_flag.set()
         self.cancel_btn.config(state=tk.DISABLED, text="正在取消...")
         self.pause_btn.config(state=tk.DISABLED)
@@ -1376,12 +1783,47 @@ class UploaderApp(tk.Tk):
         self._append_log("正在取消 ...")
 
     def _on_close(self) -> None:
+        if self.uploading and not self.paused:
+            messagebox.showwarning(
+                "提示",
+                "正在上传，请先点击“暂停上传”或“取消上传”，然后再关闭程序。",
+                parent=self,
+            )
+            return
+        if (
+            self.uploading
+            and self.paused
+            and not self._resume_pending
+            and not self.pause_ack_event.is_set()
+        ):
+            if not self._close_waiting_for_pause:
+                self._close_waiting_for_pause = True
+                self.status_var.set("正在保存续传检查点，请稍候...")
+                self.after(50, self._finish_close_after_pause)
+            return
+        self._confirm_close()
+
+    def _finish_close_after_pause(self) -> None:
+        if (
+            self.uploading
+            and self.paused
+            and not self._resume_pending
+            and not self.pause_ack_event.is_set()
+        ):
+            self.after(50, self._finish_close_after_pause)
+            return
+        self._close_waiting_for_pause = False
+        self._confirm_close()
+
+    def _confirm_close(self) -> None:
         if self.uploading:
-            if not messagebox.askyesno(
-                "确认退出", "正在上传，确定要退出吗？\n未完成的上传会被中止。", parent=self
-            ):
-                return
-            self.cancel_flag.set()
+            prompt = "当前上传已暂停。确定退出程序吗？续传进度会保留，下次启动可继续上传。"
+        elif self._resume_record_path and os.path.isfile(self._resume_record_path):
+            prompt = "还有待续传任务。确定退出程序吗？续传记录会保留。"
+        else:
+            prompt = "确定退出程序吗？"
+        if not ask_centered_confirmation(self, "确认退出", prompt):
+            return
         if self._drop_target is not None:
             self._drop_target.close()
         self.destroy()

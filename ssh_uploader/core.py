@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import errno
 import hashlib
+import json
 import os
 import posixpath
 import socket
@@ -36,6 +37,7 @@ MAX_PARALLEL_CONNECTIONS = 10
 RATE_CHUNK_SECONDS = 0.1
 # SFTP 通道读写超时：避免连接半开/服务器无响应时 Paramiko 调用无限阻塞（取消仍会主动中断连接）
 SFTP_IO_TIMEOUT = 5.0
+CHECKPOINT_INTERVAL = 1024 * 1024
 
 LogFn = Callable[[str], None]
 ProgressFn = Callable[["ProgressInfo"], None]
@@ -352,22 +354,6 @@ def _open_sftp_session(client: paramiko.SSHClient, timeout: float = DEFAULT_TIME
     return session
 
 
-def replace_remote_file(sftp: Any, tmp_path: str, remote_path: str) -> None:
-    """用临时文件原子替换目标文件；服务器不支持 posix-rename 时退回 remove+rename。"""
-    posix_rename = getattr(sftp, "posix_rename", None)
-    if posix_rename is not None:
-        try:
-            posix_rename(tmp_path, remote_path)
-            return
-        except OSError:
-            pass
-    try:
-        sftp.remove(remote_path)
-    except OSError:
-        pass
-    sftp.rename(tmp_path, remote_path)
-
-
 def format_timestamp(timestamp: float | None = None) -> str:
     """返回 YYYYMMDDHHMMSS 格式的本地时间戳。"""
     if timestamp is None:
@@ -421,6 +407,45 @@ def resolve_remote_target(
         candidate = timestamped_remote_path(remote_path, f"{stamp}_{suffix}")
         suffix += 1
     return candidate, True
+
+
+def _resolve_staging_path(sftp: Any, remote_path: str, timestamp: str) -> str:
+    """为每次上传分配带时间戳且未被占用的暂存目标路径。"""
+    suffix = 1
+    while True:
+        stamp = timestamp if suffix == 1 else f"{timestamp}_{suffix}"
+        candidate = timestamped_remote_path(remote_path, stamp)
+        if not _remote_exists(sftp, candidate) and not _remote_exists(
+            sftp, candidate + PART_SUFFIX
+        ):
+            return candidate
+        suffix += 1
+
+
+def _commit_uploaded_file(
+    sftp: Any,
+    tmp_path: str,
+    requested_path: str,
+    staging_path: str,
+    timestamp: str,
+    before_commit: Callable[[str], None] | None = None,
+) -> str:
+    """完成上传时优先使用原名，否则保留唯一时间戳名；不主动覆盖目标。"""
+    candidate = requested_path if not _remote_exists(sftp, requested_path) else staging_path
+    while True:
+        if candidate != requested_path and _remote_exists(sftp, candidate):
+            candidate = _resolve_staging_path(sftp, requested_path, timestamp)
+        if before_commit is not None:
+            before_commit(candidate)
+        try:
+            # SFTP rename 不替换已存在的目标；目标在检查后被并发创建时，改用时间戳名。
+            sftp.rename(tmp_path, candidate)
+            return candidate
+        except OSError:
+            if _remote_exists(sftp, candidate):
+                candidate = _resolve_staging_path(sftp, requested_path, timestamp)
+                continue
+            raise
 
 
 def _relative_to_base(base: str, path: str) -> str:
@@ -515,14 +540,41 @@ class _PauseGate:
         pause_event: threading.Event | None,
         cancel_event: threading.Event | None,
         clock: Callable[[], float],
+        pause_ack_event: threading.Event | None = None,
     ):
         self.pause_event = pause_event
         self.cancel_event = cancel_event
+        self.pause_ack_event = pause_ack_event
         self._clock = clock
         self._lock = threading.Lock()
         self._paused_since: float | None = None
         self._paused_total = 0.0
         self._ever_paused = False
+        self._pause_participants = 1
+        self._paused_threads: set[threading.Thread] = set()
+        self._finished_threads: set[threading.Thread] = set()
+
+    def set_pause_participants(self, count: int) -> None:
+        with self._lock:
+            self._pause_participants = max(1, int(count))
+            self._paused_threads.clear()
+            self._finished_threads.clear()
+            self._update_pause_ack_locked()
+
+    def participant_finished(self) -> None:
+        with self._lock:
+            self._finished_threads.add(threading.current_thread())
+            self._update_pause_ack_locked()
+
+    def _update_pause_ack_locked(self) -> None:
+        if self.pause_ack_event is None:
+            return
+        if self.pause_event is None or not self.pause_event.is_set():
+            self.pause_ack_event.clear()
+            return
+        ready = len(self._paused_threads | self._finished_threads) >= self._pause_participants
+        if ready:
+            self.pause_ack_event.set()
 
     def paused_ever(self) -> bool:
         with self._lock:
@@ -542,29 +594,43 @@ class _PauseGate:
             self._paused_total += max(0.0, self._clock() - self._paused_since)
             self._paused_since = None
 
-    def wait(self, abort_event: threading.Event | None = None) -> None:
+    def wait(
+        self,
+        abort_event: threading.Event | None = None,
+        on_pause: Callable[[], None] | None = None,
+    ) -> None:
         """若已暂停则等待继续；取消立即抛出；abort_event 置位时安静返回。"""
         _check_cancel(self.cancel_event)
         if self.pause_event is None or not self.pause_event.is_set():
             if self._paused_since is not None:
                 self._close_pause_interval()
             return
+        thread = threading.current_thread()
+        pause_callback_done = False
         while self.pause_event.is_set():
             _check_cancel(self.cancel_event)
             if abort_event is not None and abort_event.is_set():
                 # 其他连接出错导致中止：结束暂停计时后由调用方按 stop 退出
                 self._close_pause_interval()
                 return
+            if not pause_callback_done and on_pause is not None:
+                on_pause()
+                pause_callback_done = True
             now = self._clock()
             with self._lock:
                 self._ever_paused = True
                 if self._paused_since is None:
                     self._paused_since = now
+                self._paused_threads.add(thread)
+                self._update_pause_ack_locked()
             # 休眠片段保持很短，暂停期间点击取消也能迅速响应
             if self.cancel_event is not None:
                 self.cancel_event.wait(0.02)
             else:
                 time.sleep(0.02)
+        with self._lock:
+            self._paused_threads.discard(thread)
+            self._update_pause_ack_locked()
         self._close_pause_interval()
 
 
@@ -809,6 +875,187 @@ class UploadSummary:
         return not self.cancelled and not self.failed
 
 
+def _upload_job_key(profile: dict[str, Any], remote_base: str, plan: UploadPlan) -> str:
+    """生成不含凭据的任务标识；文件大小和修改时间变化时视为新任务。"""
+    files = []
+    for item in plan.files:
+        try:
+            st = os.stat(item.local_path)
+            mtime_ns = st.st_mtime_ns
+            if st.st_size != item.size:
+                raise UploadError(f"本地文件在准备上传时发生变化：{item.local_path}")
+            size = item.size
+        except OSError:
+            mtime_ns = None
+            size = item.size
+        files.append(
+            {
+                "path": os.path.normcase(os.path.abspath(item.local_path)),
+                "remote": item.remote_rel,
+                "size": size,
+                "mtime_ns": mtime_ns,
+            }
+        )
+    identity = {
+        "host": str(profile.get("host") or "").strip().lower(),
+        "port": str(profile.get("port") or "22").strip(),
+        "user": str(profile.get("user") or "").strip(),
+        "remote_base": normalize_remote_dir(remote_base),
+        "files": files,
+    }
+    encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _write_checkpoint(path: str, data: dict[str, Any]) -> None:
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    data["updated_at"] = time.time()
+    fd, tmp_path = tempfile.mkstemp(prefix=".upload-checkpoint-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _sha256_local_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        while True:
+            data = stream.read(1024 * 1024)
+            if not data:
+                break
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def _sha256_remote_file(sftp: Any, path: str) -> str:
+    digest = hashlib.sha256()
+    with sftp.open(path, "rb") as stream:
+        while True:
+            data = stream.read(1024 * 1024)
+            if not data:
+                break
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def _read_checkpoint(path: str, job_key: str) -> dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return {"version": 1, "job_key": job_key, "files": {}}
+    except (OSError, ValueError) as exc:
+        raise UploadError(f"无法读取续传检查点 {path}：{exc}") from exc
+    if not isinstance(data, dict) or data.get("version") != 1 or data.get("job_key") != job_key:
+        # 路径按任务标识区分；发现异常内容时不覆盖，避免误用或丢失已有进度。
+        raise UploadError(f"续传检查点无效或与当前上传任务不匹配：{path}")
+    files = data.get("files")
+    if not isinstance(files, dict):
+        raise UploadError(f"续传检查点格式无效：{path}")
+    for key, entry in files.items():
+        if (
+            not isinstance(key, str)
+            or not key.isdigit()
+            or not isinstance(entry, dict)
+            or entry.get("status") not in ("active", "committing", "done")
+            or not isinstance(entry.get("remote_path"), str)
+            or not isinstance(entry.get("offset"), int)
+            or entry["offset"] < 0
+            or (
+                "final_path" in entry
+                and not isinstance(entry["final_path"], str)
+            )
+            or (
+                "sha256" in entry
+                and (
+                    not isinstance(entry["sha256"], str)
+                    or len(entry["sha256"]) != 64
+                    or any(char not in "0123456789abcdef" for char in entry["sha256"])
+                )
+            )
+            or (
+                "block_offsets" in entry
+                and (
+                    not isinstance(entry["block_offsets"], dict)
+                    or any(
+                        not isinstance(block, str)
+                        or not block.isdigit()
+                        or not isinstance(offset, int)
+                        or offset < 0
+                        for block, offset in entry["block_offsets"].items()
+                    )
+                )
+            )
+            or (
+                "completed_blocks" in entry
+                and (
+                    not isinstance(entry["completed_blocks"], list)
+                    or any(
+                        not isinstance(block, int) or block < 0
+                        for block in entry["completed_blocks"]
+                    )
+                )
+            )
+            or (
+                "block_size" in entry
+                and (
+                    not isinstance(entry["block_size"], int)
+                    or entry["block_size"] < 1
+                )
+            )
+        ):
+            raise UploadError(f"续传检查点内容无效：{path}")
+    return data
+
+
+def load_resume_records(checkpoint_dir: str) -> list[dict[str, Any]]:
+    """读取包含任务快照的续传记录，按最近更新时间倒序返回。"""
+    try:
+        paths = [
+            os.path.join(checkpoint_dir, name)
+            for name in os.listdir(checkpoint_dir)
+            if name.endswith(".json")
+        ]
+    except FileNotFoundError:
+        return []
+    records: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as stream:
+                data = json.load(stream)
+        except (OSError, ValueError):
+            continue
+        task = data.get("task") if isinstance(data, dict) else None
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != 1
+            or not isinstance(data.get("job_key"), str)
+            or not isinstance(data.get("files"), dict)
+            or not isinstance(task, dict)
+            or not isinstance(task.get("items"), list)
+        ):
+            continue
+        records.append({"path": path, "checkpoint": data})
+    def updated_at(record: dict[str, Any]) -> float:
+        try:
+            return float(record["checkpoint"].get("updated_at") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    records.sort(key=updated_at, reverse=True)
+    return records
+
+
 def upload_with_sftp(
     sftp: Any,
     remote_base: str,
@@ -831,6 +1078,9 @@ def upload_with_sftp(
     parallel_min_size: int = PARALLEL_MIN_FILE_SIZE,
     parallel_block_size: int = PARALLEL_BLOCK_SIZE,
     parallel_connections: int = MAX_PARALLEL_CONNECTIONS,
+    checkpoint: dict[str, Any] | None = None,
+    checkpoint_path: str | None = None,
+    pause_ack_event: threading.Event | None = None,
 ) -> UploadSummary:
     """在已打开的 SFTP 会话上执行上传计划。
 
@@ -860,13 +1110,78 @@ def upload_with_sftp(
     base = expand_remote_dir(sftp, normalize_remote_dir(remote_base) or DEFAULT_REMOTE_DIR)
     log(f"远程目录：{base}")
     dir_cache: set[str] = set()
-    gate = _pause_gate or _PauseGate(pause_event, cancel_event, clock)
+    gate = _pause_gate or _PauseGate(
+        pause_event, cancel_event, clock, pause_ack_event=pause_ack_event
+    )
     for rel_dir in plan.dirs:
         gate.wait()
         ensure_remote_dir(sftp, remote_join(base, rel_dir), dir_cache)
 
+    checkpoint_files: dict[str, Any] = (
+        checkpoint.setdefault("files", {}) if checkpoint is not None else {}
+    )
+    checkpoint_lock = threading.Lock()
+    source_hashes: dict[int, str] = {}
+    if checkpoint is not None:
+        # A completed file must match both its size and content hash. Older
+        # checkpoints without a hash are safely re-uploaded rather than trusted.
+        changed_checkpoint = False
+        for key, entry in checkpoint_files.items():
+            if not isinstance(entry, dict) or entry.get("status") != "done":
+                continue
+            try:
+                file_index = int(key)
+            except (TypeError, ValueError):
+                continue
+            if not 0 <= file_index < len(plan.files):
+                continue
+            remote_path = entry.get("remote_path")
+            try:
+                source_hash = _sha256_local_file(plan.files[file_index].local_path)
+            except OSError:
+                source_hash = None
+            if source_hash is not None:
+                source_hashes[file_index] = source_hash
+            try:
+                attrs = (
+                    sftp.stat(remote_path)
+                    if isinstance(remote_path, str) and remote_path
+                    else None
+                )
+            except OSError as exc:
+                if not isinstance(exc, FileNotFoundError) and getattr(exc, "errno", None) != errno.ENOENT:
+                    raise
+                attrs = None
+            expected_hash = entry.get("sha256")
+            valid_remote = (
+                attrs is None
+                or not stat.S_ISREG(getattr(attrs, "st_mode", 0))
+                or int(getattr(attrs, "st_size", -1)) != plan.files[file_index].size
+                or not isinstance(expected_hash, str)
+                or expected_hash != source_hash
+            )
+            if not valid_remote:
+                valid_remote = _sha256_remote_file(sftp, remote_path) != expected_hash
+            if valid_remote:
+                entry["status"] = "active"
+                entry["offset"] = 0
+                entry.pop("remote_path", None)
+                entry.pop("sha256", None)
+                entry.pop("completed_blocks", None)
+                entry.pop("block_size", None)
+                changed_checkpoint = True
+        if changed_checkpoint and checkpoint_path:
+            _write_checkpoint(checkpoint_path, checkpoint)
     total = plan.total_bytes
-    done = 0
+    completed_indices = {
+        int(key)
+        for key, entry in checkpoint_files.items()
+        if isinstance(entry, dict) and entry.get("status") == "done"
+    }
+    done = sum(plan.files[i].size for i in completed_indices if 0 <= i < len(plan.files))
+    if summary.uploaded == 0 and summary.uploaded_bytes == 0 and completed_indices:
+        summary.uploaded = len(completed_indices)
+        summary.uploaded_bytes = done
     started = clock()
     last_emit = float("-inf")
     state = {"index": 0, "name": "", "file_done": 0, "file_size": 0}
@@ -923,7 +1238,8 @@ def upload_with_sftp(
 
     limiter = RateLimiter(rate_bps, clock=clock)
     limiter.start()
-    emit(force=True)
+    if not plan.files:
+        emit(force=True)
 
     if rate_bps and rate_bps > 0:
         chunk_size = max(1, min(int(chunk_size), int(rate_bps * RATE_CHUNK_SECONDS)))
@@ -935,30 +1251,125 @@ def upload_with_sftp(
         if callable(fn):
             fn(True)
 
+    def persist_checkpoint() -> None:
+        if checkpoint is not None and checkpoint_path:
+            _write_checkpoint(checkpoint_path, checkpoint)
+
     def upload_single(item: PlannedFile, tmp_path: str) -> None:
         nonlocal done
-        with open(item.local_path, "rb") as src, sftp.open(tmp_path, "wb") as dst:
-            set_pipelined(dst)
-            while True:
-                gate.wait()
-                data = src.read(chunk_size)
-                if not data:
-                    break
-                n = len(data)
-                limiter.consume(n, cancel_event)
-                gate.wait()
-                dst.write(data)
+        file_index = state["index"] - 1
+        entry = checkpoint_files.get(str(file_index), {}) if checkpoint is not None else {}
+        offset = max(0, min(int(entry.get("offset") or 0), item.size))
+        if offset:
+            try:
+                remote_size = int(sftp.stat(tmp_path).st_size)
+                offset = min(offset, remote_size)
+            except (OSError, AttributeError, TypeError, ValueError):
+                offset = 0
+        with state_lock:
+            done += offset - state["file_done"]
+            state["file_done"] = offset
+        emit(force=True)
+        with open(item.local_path, "rb") as src:
+            src.seek(offset)
+            mode = "r+" if offset else "wb"
+            try:
+                dst_context = sftp.open(tmp_path, mode)
+            except OSError:
+                if not offset:
+                    raise
+                # Some SFTP servers allow creating/truncating uploads but reject
+                # read/write mode. In that case discard this file's resume offset
+                # and safely restart it from the beginning.
                 with state_lock:
-                    done += n
-                    state["file_done"] += n
-                emit()
+                    done -= state["file_done"]
+                    state["file_done"] = 0
+                offset = 0
+                src.seek(0)
+                if checkpoint is not None:
+                    entry["offset"] = 0
+                    entry.pop("completed_blocks", None)
+                    entry.pop("block_offsets", None)
+                    entry.pop("block_size", None)
+                    checkpoint_files[str(file_index)] = entry
+                    persist_checkpoint()
+                log(f"服务器不支持从断点继续写入，改为从头上传：{item.remote_rel}")
+                dst_context = sftp.open(tmp_path, "wb")
+            with dst_context as dst:
+                if offset:
+                    dst.seek(offset)
+                set_pipelined(dst)
 
-    def upload_parallel(item: PlannedFile, tmp_path: str, worker_sftps: list[Any]) -> None:
+                def checkpoint_on_pause() -> None:
+                    flush = getattr(dst, "flush", None)
+                    if callable(flush):
+                        flush()
+                    with state_lock:
+                        current_offset = state["file_done"]
+                    if checkpoint is not None:
+                        entry["status"] = "active"
+                        entry["remote_path"] = tmp_path[: -len(PART_SUFFIX)]
+                        entry["offset"] = current_offset
+                        checkpoint_files[str(file_index)] = entry
+                        persist_checkpoint()
+
+                while True:
+                    gate.wait(on_pause=checkpoint_on_pause)
+                    data = src.read(chunk_size)
+                    if not data:
+                        break
+                    n = len(data)
+                    limiter.consume(n, cancel_event)
+                    gate.wait(on_pause=checkpoint_on_pause)
+                    dst.write(data)
+                    with state_lock:
+                        done += n
+                        state["file_done"] += n
+                        current_offset = state["file_done"]
+                    if checkpoint is not None:
+                        entry["status"] = "active"
+                        entry["remote_path"] = tmp_path[: -len(PART_SUFFIX)]
+                        if current_offset - int(entry.get("offset") or 0) >= CHECKPOINT_INTERVAL:
+                            flush = getattr(dst, "flush", None)
+                            if callable(flush):
+                                flush()
+                            entry["offset"] = current_offset
+                            checkpoint_files[str(file_index)] = entry
+                            persist_checkpoint()
+                    emit()
+                if checkpoint is not None:
+                    flush = getattr(dst, "flush", None)
+                    if callable(flush):
+                        flush()
+                    truncate = getattr(dst, "truncate", None)
+                    if callable(truncate):
+                        truncate(item.size)
+                    entry["offset"] = item.size
+                    entry["status"] = "active"
+                    entry["remote_path"] = tmp_path[: -len(PART_SUFFIX)]
+                    checkpoint_files[str(file_index)] = entry
+                    persist_checkpoint()
+
+    def upload_parallel(
+        item: PlannedFile,
+        tmp_path: str,
+        worker_sftps: list[Any],
+        *,
+        completed_blocks: set[int] | None = None,
+        block_offsets: dict[int, int] | None = None,
+        on_block_progress: Callable[[int, int], bool] | None = None,
+        on_block_checkpoint: Callable[[int, int], None] | None = None,
+        on_block_complete: Callable[[int], None] | None = None,
+    ) -> None:
         """多条独立 SFTP 连接分块并行写入同一临时文件；共享同一个全局限速器。"""
         size = item.size
         block_size = max(1, int(parallel_block_size))
         block_count = (size + block_size - 1) // block_size
         next_block = [0]
+        if completed_blocks is None:
+            completed_blocks = set()
+        if block_offsets is None:
+            block_offsets = {}
         block_lock = threading.Lock()
         abort = threading.Event()
         stop_events = [e for e in (cancel_event, abort) if e is not None]
@@ -966,14 +1377,16 @@ def upload_with_sftp(
         errors: list[tuple[Any, BaseException]] = []
         error_lock = threading.Lock()
 
-        def take_block() -> tuple[int, int] | None:
+        def take_block() -> tuple[int, int, int] | None:
             with block_lock:
+                while next_block[0] in completed_blocks:
+                    next_block[0] += 1
                 idx = next_block[0]
                 if idx >= block_count:
                     return None
                 next_block[0] = idx + 1
             start = idx * block_size
-            return start, min(block_size, size - start)
+            return idx, start, min(block_size, size - start)
 
         def worker(wsftp: Any) -> None:
             nonlocal done
@@ -987,12 +1400,32 @@ def upload_with_sftp(
                         block = take_block()
                         if block is None:
                             break
-                        start, length = block
-                        src.seek(start)
-                        dst.seek(start)
-                        remaining = length
+                        block_idx, start, length = block
+                        block_done = max(0, min(block_offsets.get(block_idx, 0), length))
+                        src.seek(start + block_done)
+                        dst.seek(start + block_done)
+                        remaining = length - block_done
+
+                        last_checkpointed_offset = block_done
+
+                        def checkpoint_on_pause() -> None:
+                            nonlocal last_checkpointed_offset
+                            if (
+                                gate.pause_event is None
+                                or not gate.pause_event.is_set()
+                                or (cancel_event is not None and cancel_event.is_set())
+                                or on_block_checkpoint is None
+                                or block_done <= last_checkpointed_offset
+                            ):
+                                return
+                            flush = getattr(dst, "flush", None)
+                            if callable(flush):
+                                flush()
+                            on_block_checkpoint(block_idx, block_done)
+                            last_checkpointed_offset = block_done
+
                         while remaining > 0:
-                            gate.wait(stop)
+                            gate.wait(stop, on_pause=checkpoint_on_pause)
                             if stop.is_set():
                                 break
                             data = src.read(min(chunk_size, remaining))
@@ -1008,15 +1441,32 @@ def upload_with_sftp(
                                     raise
                                 # 其他连接出错触发的内部中止：安静退出
                                 return
-                            gate.wait(stop)
+                            gate.wait(stop, on_pause=checkpoint_on_pause)
                             if stop.is_set():
                                 break
                             dst.write(data)
                             remaining -= n
+                            block_done += n
                             with state_lock:
                                 done += n
                                 state["file_done"] += n
+                            if (
+                                on_block_progress is not None
+                                and on_block_progress(block_idx, block_done)
+                            ):
+                                flush = getattr(dst, "flush", None)
+                                if callable(flush):
+                                    flush()
+                                if on_block_checkpoint is not None:
+                                    on_block_checkpoint(block_idx, block_done)
+                                    last_checkpointed_offset = block_done
                             emit()
+                        if remaining == 0:
+                            flush = getattr(dst, "flush", None)
+                            if callable(flush):
+                                flush()
+                            if on_block_complete is not None:
+                                on_block_complete(block_idx)
             except UploadCancelled:
                 if cancel_event is not None and cancel_event.is_set():
                     raise
@@ -1027,6 +1477,8 @@ def upload_with_sftp(
                 with error_lock:
                     errors.append((wsftp, exc))
                 abort.set()
+            finally:
+                gate.participant_finished()
 
         def thread_entry(wsftp: Any) -> None:
             try:
@@ -1038,6 +1490,7 @@ def upload_with_sftp(
                     errors.append((wsftp, exc))
                 abort.set()
 
+        gate.set_pause_participants(len(worker_sftps))
         threads = [
             threading.Thread(
                 target=thread_entry, args=(w,), daemon=True, name=f"upload-worker-{i}"
@@ -1059,6 +1512,7 @@ def upload_with_sftp(
                     t.join(2.0)
                 else:
                     t.join()
+            gate.set_pause_participants(1)
         if cancelled or (cancel_event is not None and cancel_event.is_set()):
             raise UploadCancelled()
         if errors:
@@ -1161,12 +1615,103 @@ def upload_with_sftp(
 
     try:
         for idx, item in enumerate(plan.files, 1):
+            file_index = idx - 1
+            if checkpoint is not None and file_index not in source_hashes:
+                try:
+                    source_hashes[file_index] = _sha256_local_file(item.local_path)
+                except OSError as exc:
+                    message = format_ssh_error(exc)
+                    summary.failed.append((item.remote_rel, message))
+                    log(f"失败：{item.remote_rel} - {message}")
+                    continue
+            existing_entry = checkpoint_files.get(str(file_index), {})
+            requested_remote = remote_join(base, item.remote_rel)
+            if (
+                isinstance(existing_entry, dict)
+                and existing_entry.get("status") == "committing"
+            ):
+                stage_path = existing_entry.get("remote_path")
+                final_path = existing_entry.get("final_path")
+                expected_hash = existing_entry.get("sha256")
+                if (
+                    isinstance(stage_path, str)
+                    and stage_path
+                    and isinstance(final_path, str)
+                    and final_path
+                    and isinstance(expected_hash, str)
+                    and expected_hash == source_hashes[file_index]
+                    and _remote_exists(sftp, final_path)
+                    and not _remote_exists(sftp, stage_path + PART_SUFFIX)
+                ):
+                    attrs = sftp.stat(final_path)
+                    if (
+                        stat.S_ISREG(getattr(attrs, "st_mode", 0))
+                        and int(getattr(attrs, "st_size", -1)) == item.size
+                        and _sha256_remote_file(sftp, final_path) == expected_hash
+                    ):
+                        existing_entry["status"] = "done"
+                        existing_entry["remote_path"] = final_path
+                        existing_entry["offset"] = item.size
+                        existing_entry.pop("final_path", None)
+                        persist_checkpoint()
+                        with state_lock:
+                            done += item.size
+                            state.update(
+                                index=idx,
+                                name=item.remote_rel,
+                                file_done=item.size,
+                                file_size=item.size,
+                            )
+                        summary.uploaded += 1
+                        summary.uploaded_bytes += item.size
+                        if final_path != requested_remote:
+                            summary.renamed.append(
+                                (item.remote_rel, _relative_to_base(base, final_path))
+                            )
+                        emit(force=True)
+                        continue
+                existing_entry["status"] = "active"
+                existing_entry.pop("final_path", None)
+                existing_entry.pop("sha256", None)
+                persist_checkpoint()
+            if isinstance(existing_entry, dict) and existing_entry.get("status") == "done":
+                saved_remote = str(existing_entry.get("remote_path") or "")
+                if saved_remote and saved_remote != requested_remote:
+                    summary.renamed.append(
+                        (item.remote_rel, _relative_to_base(base, saved_remote))
+                    )
+                with state_lock:
+                    state.update(index=idx, name=item.remote_rel, file_done=item.size, file_size=item.size)
+                emit(force=True)
+                continue
             gate.wait()
             _check_cancel(cancel_event)
+            has_block_checkpoint = (
+                checkpoint is not None
+                and isinstance(existing_entry, dict)
+                and (
+                    isinstance(existing_entry.get("completed_blocks"), list)
+                    or isinstance(existing_entry.get("block_offsets"), dict)
+                )
+            )
+            offset = (
+                0
+                if has_block_checkpoint
+                else int(existing_entry.get("offset") or 0)
+                if isinstance(existing_entry, dict)
+                else 0
+            )
             with state_lock:
-                state.update(index=idx, name=item.remote_rel, file_done=0, file_size=item.size)
+                state.update(index=idx, name=item.remote_rel, file_done=offset, file_size=item.size)
+            if offset:
+                done += min(offset, item.size)
             retried_after_reconnect = False
-            remote_path: str | None = None
+            remote_path: str | None = (
+                str(existing_entry.get("remote_path"))
+                if isinstance(existing_entry, dict) and existing_entry.get("remote_path")
+                else None
+            )
+            stage_timestamp = format_timestamp(now())
             renamed = False
             while True:
                 tmp_path: str | None = None
@@ -1174,19 +1719,29 @@ def upload_with_sftp(
                     requested_path = remote_join(base, item.remote_rel)
                     ensure_remote_dir(sftp, posixpath.dirname(requested_path), dir_cache)
                     if remote_path is None:
-                        # 首次解析后重连重传沿用同一目标路径，避免重新生成时间戳留下孤立临时文件
-                        remote_path, renamed = resolve_remote_target(
-                            sftp, requested_path, timestamp=format_timestamp(now())
+                        # 先始终上传到唯一的时间戳暂存名，成功后再按最终目标状态决定文件名。
+                        remote_path = _resolve_staging_path(
+                            sftp, requested_path, stage_timestamp
                         )
-                        if renamed:
-                            log(
-                                f"目标已存在，重命名：{item.remote_rel} -> "
-                                f"{_relative_to_base(base, remote_path)}"
-                            )
+                        if checkpoint is not None:
+                            checkpoint_files[str(file_index)] = {
+                                "status": "active",
+                                "remote_path": remote_path,
+                                "offset": offset,
+                            }
+                    if checkpoint is not None:
+                        checkpoint_files.setdefault(
+                            str(file_index),
+                            {
+                                "status": "active",
+                                "remote_path": remote_path,
+                                "offset": offset,
+                            },
+                        )
+                        persist_checkpoint()
                     log(
                         f"[{idx}/{len(plan.files)}] 上传 {item.remote_rel}（{fmt_size(item.size)}）"
                     )
-                    emit(force=True)
                     tmp_path = remote_path + PART_SUFFIX
                     if active_tmp is not None:
                         active_tmp[0] = tmp_path
@@ -1214,15 +1769,175 @@ def upload_with_sftp(
                                 )
                         workers = [sftp] + extra_sftps[: max(0, wanted - 1)]
                         if len(workers) <= 1:
+                            if checkpoint is not None and has_block_checkpoint:
+                                rollback_current_file()
+                                checkpoint_files[str(file_index)] = {
+                                    "status": "active",
+                                    "remote_path": remote_path,
+                                    "offset": 0,
+                                    "completed_blocks": [],
+                                    "block_offsets": {},
+                                }
+                                persist_checkpoint()
                             upload_single(item, tmp_path)
                         else:
                             _check_cancel(cancel_event)
                             log(f"大文件并行上传：{len(workers)} 个连接，分块 {fmt_size(block_size)}")
-                            # 先创建空临时文件，各连接再用 "r+" 打开并写入各自负责的偏移区间
-                            with sftp.open(tmp_path, "wb"):
-                                pass
+                            completed_blocks: set[int] = set()
+                            partial_offsets: dict[int, int] = {}
+                            if checkpoint is not None:
+                                entry = checkpoint_files[str(file_index)]
+                                if offset:
+                                    # 旧版顺序检查点不能直接等价为并行块进度，退回文件起点。
+                                    rollback_current_file()
+                                    offset = 0
+                                    entry["offset"] = 0
+                                raw_blocks = entry.get("completed_blocks", [])
+                                if isinstance(raw_blocks, list):
+                                    completed_blocks = {
+                                        int(block)
+                                        for block in raw_blocks
+                                        if 0 <= int(block) < (item.size + block_size - 1) // block_size
+                                    }
+                                raw_offsets = entry.get("block_offsets", {})
+                                if isinstance(raw_offsets, dict):
+                                    for raw_block, raw_offset in raw_offsets.items():
+                                        try:
+                                            block = int(raw_block)
+                                            block_offset = int(raw_offset)
+                                        except (TypeError, ValueError):
+                                            continue
+                                        if (
+                                            0 <= block < (item.size + block_size - 1) // block_size
+                                            and block_offset > 0
+                                        ):
+                                            partial_offsets[block] = block_offset
+                                if entry.get("block_size") != block_size:
+                                    completed_blocks.clear()
+                                    partial_offsets.clear()
+                                # 只信任服务器临时文件中仍有完整落盘范围的块。
+                                try:
+                                    remote_size = int(sftp.stat(tmp_path).st_size)
+                                except (OSError, AttributeError, TypeError, ValueError):
+                                    remote_size = 0
+                                completed_blocks = {
+                                    block
+                                    for block in completed_blocks
+                                    if min(item.size, (block + 1) * block_size) <= remote_size
+                                }
+                                partial_offsets = {
+                                    block: min(
+                                        offset,
+                                        min(block_size, item.size - block * block_size),
+                                    )
+                                    for block, offset in partial_offsets.items()
+                                    if block not in completed_blocks
+                                    and block * block_size + offset <= remote_size
+                                }
+                                fully_saved_offsets = {
+                                    block
+                                    for block, offset in partial_offsets.items()
+                                    if offset >= min(block_size, item.size - block * block_size)
+                                }
+                                completed_blocks.update(fully_saved_offsets)
+                                partial_offsets = {
+                                    block: offset
+                                    for block, offset in partial_offsets.items()
+                                    if block not in fully_saved_offsets
+                                }
+                                if not completed_blocks and not partial_offsets:
+                                    # 没有可安全复用的完整块或局部偏移：从空临时文件重新开始。
+                                    with sftp.open(tmp_path, "wb"):
+                                        pass
+                                entry["offset"] = 0
+                                entry["block_size"] = block_size
+                                entry["completed_blocks"] = sorted(completed_blocks)
+                                entry["block_offsets"] = {
+                                    str(block): offset
+                                    for block, offset in partial_offsets.items()
+                                }
+                                entry["status"] = "active"
+                                entry["remote_path"] = remote_path
+                                persist_checkpoint()
+                                already_done = sum(
+                                    min(block_size, item.size - block * block_size)
+                                    for block in completed_blocks
+                                ) + sum(partial_offsets.values())
+                                with state_lock:
+                                    state["file_done"] = already_done
+                                    done += already_done
+                            else:
+                                # 新建空临时文件，各连接随机写入各自负责的偏移区间。
+                                with sftp.open(tmp_path, "wb"):
+                                    pass
+
+                            emit(force=True)
+
+                            def mark_block_complete(block: int) -> None:
+                                if checkpoint is None:
+                                    return
+                                with checkpoint_lock:
+                                    completed_blocks.add(block)
+                                    partial_offsets.pop(block, None)
+                                    live_block_offsets.pop(block, None)
+                                    persisted_block_offsets.pop(block, None)
+                                    entry["completed_blocks"] = sorted(completed_blocks)
+                                    entry["block_offsets"] = {
+                                        str(block_idx): offset
+                                        for block_idx, offset in persisted_block_offsets.items()
+                                        if offset > 0
+                                    }
+                                    entry["offset"] = 0
+                                    entry["block_size"] = block_size
+                                    entry["status"] = "active"
+                                    entry["remote_path"] = remote_path
+                                    persist_checkpoint()
+
+                            live_block_offsets = dict(partial_offsets)
+                            persisted_block_offsets = dict(partial_offsets)
+
+                            def should_checkpoint_block(block: int, offset: int) -> bool:
+                                if checkpoint is None:
+                                    return False
+                                with checkpoint_lock:
+                                    live_block_offsets[block] = offset
+                                    uncheckpointed = sum(
+                                        max(0, current - persisted_block_offsets.get(block_idx, 0))
+                                        for block_idx, current in live_block_offsets.items()
+                                    )
+                                    return uncheckpointed >= CHECKPOINT_INTERVAL
+
+                            def persist_block_offset(block: int, offset: int) -> None:
+                                if checkpoint is None:
+                                    return
+                                with checkpoint_lock:
+                                    persisted_block_offsets[block] = offset
+                                    entry["block_offsets"] = {
+                                        str(block_idx): saved_offset
+                                        for block_idx, saved_offset in persisted_block_offsets.items()
+                                        if saved_offset > 0
+                                    }
+                                    entry["status"] = "active"
+                                    entry["remote_path"] = remote_path
+                                    persist_checkpoint()
+
                             try:
-                                upload_parallel(item, tmp_path, workers)
+                                upload_parallel(
+                                    item,
+                                    tmp_path,
+                                    workers,
+                                    completed_blocks=completed_blocks,
+                                    block_offsets=partial_offsets,
+                                    on_block_progress=should_checkpoint_block
+                                    if checkpoint is not None
+                                    else None,
+                                    on_block_checkpoint=persist_block_offset
+                                    if checkpoint is not None
+                                    else None,
+                                    on_block_complete=mark_block_complete
+                                    if checkpoint is not None
+                                    else None,
+                                )
                             except UploadCancelled:
                                 raise
                             except _ParallelUploadError as exc:
@@ -1232,14 +1947,52 @@ def upload_with_sftp(
                                     parallel_disabled = True
                                     extra_unavailable = True
                                     close_extras()
+                                if checkpoint is not None:
+                                    checkpoint_files[str(file_index)] = {
+                                        "status": "active",
+                                        "remote_path": remote_path,
+                                        "offset": 0,
+                                        "completed_blocks": [],
+                                        "block_offsets": {},
+                                    }
+                                    persist_checkpoint()
                                 rollback_current_file()
                                 upload_single(item, tmp_path)
                     else:
                         upload_single(item, tmp_path)
-                    replace_remote_file(sftp, tmp_path, remote_path)
+                    gate.wait()
+
+                    def before_commit(final_path: str) -> None:
+                        if checkpoint is None:
+                            return
+                        entry = checkpoint_files[str(file_index)]
+                        entry["status"] = "committing"
+                        entry["remote_path"] = remote_path
+                        entry["final_path"] = final_path
+                        entry["offset"] = item.size
+                        entry["sha256"] = source_hashes[file_index]
+                        persist_checkpoint()
+
+                    remote_path = _commit_uploaded_file(
+                        sftp,
+                        tmp_path,
+                        requested_path,
+                        remote_path,
+                        format_timestamp(now()),
+                        before_commit=before_commit if checkpoint is not None else None,
+                    )
+                    renamed = remote_path != requested_path
+                    if renamed:
+                        log(
+                            f"目标已存在，重命名：{item.remote_rel} -> "
+                            f"{_relative_to_base(base, remote_path)}"
+                        )
                 except UploadCancelled:
                     if tmp_path is not None:
                         _remove_quietly(sftp, tmp_path)
+                    if checkpoint is not None:
+                        checkpoint_files.pop(str(file_index), None)
+                        persist_checkpoint()
                     raise
                 except Exception as exc:
                     if tmp_path is not None:
@@ -1249,6 +2002,9 @@ def upload_with_sftp(
                         raise UploadCancelled() from exc
                     if active_tmp is not None:
                         active_tmp[0] = None
+                    if checkpoint is not None:
+                        checkpoint_files.pop(str(file_index), None)
+                        persist_checkpoint()
                     rollback_current_file()
                     if (
                         reconnect_sftp is not None
@@ -1291,10 +2047,35 @@ def upload_with_sftp(
                         summary.renamed.append((item.remote_rel, _relative_to_base(base, remote_path)))
                     summary.uploaded += 1
                     summary.uploaded_bytes += item.size
+                    if checkpoint is not None:
+                        checkpoint_files[str(file_index)] = {
+                            "status": "done",
+                            "remote_path": remote_path,
+                            "offset": item.size,
+                            "sha256": source_hashes[file_index],
+                        }
+                        persist_checkpoint()
                     emit(force=True)
                     break
 
+        if checkpoint is not None:
+            if len(completed_indices | {
+                int(key) for key, entry in checkpoint_files.items()
+                if isinstance(entry, dict) and entry.get("status") == "done"
+            }) >= len(plan.files):
+                if checkpoint_path:
+                    try:
+                        os.remove(checkpoint_path)
+                    except FileNotFoundError:
+                        pass
         return summary
+    except UploadCancelled:
+        if checkpoint_path:
+            try:
+                os.remove(checkpoint_path)
+            except FileNotFoundError:
+                pass
+        raise
     finally:
         close_extras()
 
@@ -1332,6 +2113,9 @@ def upload_files(
     progress: ProgressFn | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     now: Callable[[], float] = time.time,
+    checkpoint_dir: str | None = None,
+    resume_metadata: dict[str, Any] | None = None,
+    pause_ack_event: threading.Event | None = None,
 ) -> UploadSummary:
     """连接服务器并上传计划中的所有文件，返回上传摘要。
 
@@ -1355,12 +2139,26 @@ def upload_files(
     )
 
     started = time.monotonic()
-    pause_gate = _PauseGate(pause_event, cancel_event, time.monotonic)
+    pause_gate = _PauseGate(
+        pause_event,
+        cancel_event,
+        time.monotonic,
+        pause_ack_event=pause_ack_event,
+    )
     summary = UploadSummary(
         total_files=len(plan.files),
         total_bytes=plan.total_bytes,
         duplicates=list(plan.duplicates),
     )
+    checkpoint: dict[str, Any] | None = None
+    checkpoint_path: str | None = None
+    if checkpoint_dir:
+        job_key = _upload_job_key(profile, str(profile.get("remote") or ""), plan)
+        checkpoint_path = os.path.join(checkpoint_dir, f"{job_key}.json")
+        checkpoint = _read_checkpoint(checkpoint_path, job_key)
+        if resume_metadata is not None:
+            checkpoint["task"] = resume_metadata
+        _write_checkpoint(checkpoint_path, checkpoint)
     ssh: paramiko.SSHClient | None = None
     sftp: Any = None
     active_tmp: list[str | None] = [None]
@@ -1476,6 +2274,9 @@ def upload_files(
             reconnect_sftp=reconnect_sftp,
             active_tmp=active_tmp,
             _pause_gate=pause_gate,
+            checkpoint=checkpoint,
+            checkpoint_path=checkpoint_path,
+            pause_ack_event=pause_ack_event,
         )
     except UploadCancelled:
         summary.cancelled = True
