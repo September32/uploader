@@ -210,6 +210,28 @@ def test_continue_from_restored_paused_state_starts_resume():
     assert started == [True]
 
 
+def test_cancelled_upload_resets_progress():
+    progress = {"value": 15}
+    status_var = _Var()
+    app = SimpleNamespace(
+        uploading=True,
+        paused=False,
+        _resume_pending=False,
+        pause_flag=threading.Event(),
+        _last_progress=object(),
+        _resume_record_path=None,
+        progress=progress,
+        status_var=status_var,
+        _set_busy=lambda _busy: None,
+        _append_log=lambda _text: None,
+    )
+
+    UploaderApp._on_done(app, core.UploadSummary(cancelled=True), None)
+
+    assert progress["value"] == 0
+    assert status_var.value == "已取消上传"
+
+
 def test_starting_restored_resume_keeps_progress_visible(monkeypatch):
     class _Thread:
         def __init__(self, **kwargs):
@@ -268,6 +290,7 @@ def test_cancel_pending_resume_deletes_checkpoint(monkeypatch, tmp_path):
         pause_flag=threading.Event(),
         cancel_flag=threading.Event(),
         _set_busy=lambda _busy: None,
+        progress={"value": 90},
         status_var=_Var(),
         _append_log=logs.append,
     )
@@ -278,6 +301,7 @@ def test_cancel_pending_resume_deletes_checkpoint(monkeypatch, tmp_path):
     assert not record.exists()
     assert app._resume_record_path is None
     assert not app.uploading and not app.paused and not app._resume_pending
+    assert app.progress["value"] == 0
     assert any("已取消续传任务" in line for line in logs)
 
 

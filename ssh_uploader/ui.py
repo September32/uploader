@@ -1247,6 +1247,7 @@ class UploaderApp(tk.Tk):
         if summary is None:
             return
         if summary.cancelled:
+            self.progress["value"] = 0
             self._append_log(
                 f"已取消上传：完成 {summary.uploaded}/{summary.total_files} 个文件，"
                 f"{fmt_size(summary.uploaded_bytes)}，用时 {fmt_duration(summary.elapsed)}"
@@ -1772,6 +1773,7 @@ class UploaderApp(tk.Tk):
             self._resume_pending = False
             self.pause_flag.clear()
             self.cancel_flag.clear()
+            self.progress["value"] = 0
             self._set_busy(False)
             self.status_var.set("已取消续传任务")
             self._append_log("已取消续传任务并删除本地检查点；服务器临时文件可能仍然保留")
